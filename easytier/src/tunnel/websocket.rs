@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
+    task::JoinSet,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -77,34 +78,56 @@ static TRUSTED_PROXIES: LazyLock<Vec<IpNetwork>> = LazyLock::new(|| {
     .collect()
 });
 
-#[derive(Debug)]
 pub struct WsTunnelListener {
     addr: url::Url,
     listener: Option<TcpListener>,
+    tls_acceptor: Option<TlsAcceptor>,
+    handshakes: JoinSet<Result<Box<dyn Tunnel>, TunnelError>>,
+}
+
+impl std::fmt::Debug for WsTunnelListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTunnelListener")
+            .field("addr", &self.addr)
+            .field("pending_handshakes", &self.handshakes.len())
+            .finish()
+    }
 }
 
 impl WsTunnelListener {
+    const MAX_PENDING_HANDSHAKES: usize = 512;
+
     pub fn new(addr: url::Url) -> Self {
         WsTunnelListener {
             addr,
             listener: None,
+            tls_acceptor: None,
+            handshakes: JoinSet::new(),
         }
     }
 
-    async fn try_accept(&self, stream: TcpStream) -> Result<Box<dyn Tunnel>, TunnelError> {
+    fn build_tls_acceptor() -> Result<TlsAcceptor, TunnelError> {
+        init_crypto_provider();
+        let (certs, key) = get_insecure_tls_cert();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .with_context(|| "Failed to create server config")?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    async fn try_accept(
+        addr: url::Url,
+        stream: TcpStream,
+        tls_acceptor: Option<TlsAcceptor>,
+    ) -> Result<Box<dyn Tunnel>, TunnelError> {
+        stream.set_nodelay(true)?;
         let peer_addr = stream.peer_addr()?;
         let mut remote_addr =
-            super::build_url_from_socket_addr(&peer_addr.to_string(), self.addr.scheme());
+            super::build_url_from_socket_addr(&peer_addr.to_string(), addr.scheme());
 
-        let stream = if is_wss(&self.addr)? {
-            init_crypto_provider();
-            let (certs, key) = get_insecure_tls_cert();
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .with_context(|| "Failed to create server config")?;
-
-            let stream = TlsAcceptor::from(Arc::new(config)).accept(stream).await?;
+        let stream = if let Some(acceptor) = tls_acceptor {
+            let stream = acceptor.accept(stream).await?;
             Either::Left(stream)
         } else {
             Either::Right(stream)
@@ -144,8 +167,8 @@ impl WsTunnelListener {
         let remote_addr: crate::proto::common::Url = remote_addr.into();
 
         let info = TunnelInfo {
-            tunnel_type: self.addr.scheme().to_owned(),
-            local_addr: Some(self.local_url().into()),
+            tunnel_type: addr.scheme().to_owned(),
+            local_addr: Some(addr.into()),
             remote_addr: Some(remote_addr.clone()),
             resolved_remote_addr: Some(remote_addr),
         };
@@ -161,7 +184,13 @@ impl WsTunnelListener {
 #[async_trait::async_trait]
 impl TunnelListener for WsTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
+        self.handshakes = JoinSet::new();
         self.listener = None;
+        self.tls_acceptor = if is_wss(&self.addr)? {
+            Some(Self::build_tls_acceptor()?)
+        } else {
+            None
+        };
 
         let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
         let listener = bind::<TcpListener>().addr(addr).only_v6(true).call()?;
@@ -177,14 +206,27 @@ impl TunnelListener for WsTunnelListener {
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
         loop {
             let listener = self.listener.as_ref().unwrap();
-            // only fail on tcp accept error
-            let (stream, _) = listener.accept().await?;
-            stream.set_nodelay(true).unwrap();
-            match timeout(Duration::from_secs(3), self.try_accept(stream)).await {
-                Ok(Ok(tunnel)) => return Ok(tunnel),
-                e => {
-                    tracing::error!(?e, ?self, "Failed to accept ws/wss tunnel");
-                    continue;
+            tokio::select! {
+                biased;
+                result = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                    match result {
+                        Some(Ok(Ok(tunnel))) => return Ok(tunnel),
+                        e => tracing::warn!(?e, addr = %self.addr, "Failed to accept ws/wss tunnel"),
+                    }
+                }
+                accepted = listener.accept(), if self.handshakes.len() < Self::MAX_PENDING_HANDSHAKES => {
+                    // Bound both in-flight handshakes and completed tunnels
+                    // waiting for delivery. Dropping the listener aborts them.
+                    let (stream, _) = accepted?;
+                    let addr = self.addr.clone();
+                    let tls_acceptor = self.tls_acceptor.clone();
+                    self.handshakes.spawn(async move {
+                        timeout(
+                            Duration::from_secs(3),
+                            Self::try_accept(addr, stream, tls_acceptor),
+                        )
+                        .await?
+                    });
                 }
             }
         }
@@ -383,6 +425,30 @@ pub mod tests {
         connector.connect().await.unwrap();
 
         j.abort();
+    }
+
+    #[tokio::test]
+    async fn wss_stalled_peer_does_not_block_concurrent_accept() {
+        let mut listener = WsTunnelListener::new("wss://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let port = listener.local_url().port().unwrap();
+        let j = tokio::spawn(async move { listener.accept().await });
+
+        // Open a TCP connection that never speaks TLS (simulates slowloris / scanner).
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        let mut connector =
+            WsTunnelConnector::new(format!("wss://127.0.0.1:{}", port).parse().unwrap());
+        let client_tunnel = timeout(Duration::from_secs(1), connector.connect())
+            .await
+            .expect("stalled peer must not block healthy wss handshake")
+            .unwrap();
+        let server_tunnel = timeout(Duration::from_secs(1), j)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop((client_tunnel, server_tunnel));
     }
 
     #[tokio::test]

@@ -61,7 +61,7 @@ use crate::{
 };
 
 use super::{
-    PeerPacketFilter,
+    MapScope, PeerPacketFilter,
     graph_algo::dijkstra_with_first_hop,
     peer_rpc::PeerRpcManager,
     public_ipv6::{
@@ -1333,12 +1333,12 @@ struct RouteTable {
 }
 
 impl RouteTable {
-    fn new() -> Self {
+    fn new(scope: MapScope) -> Self {
         RouteTable {
-            peer_infos: DashMap::new(),
-            next_hop_map: DashMap::new(),
-            ipv4_peer_id_map: DashMap::new(),
-            ipv6_peer_id_map: DashMap::new(),
+            peer_infos: scope.new_map(),
+            next_hop_map: scope.new_map(),
+            ipv4_peer_id_map: scope.new_map(),
+            ipv6_peer_id_map: scope.new_map(),
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
@@ -1848,13 +1848,13 @@ struct SyncRouteSession {
 }
 
 impl SyncRouteSession {
-    fn new(my_peer_id: PeerId, dst_peer_id: PeerId) -> Self {
+    fn new(my_peer_id: PeerId, dst_peer_id: PeerId, scope: MapScope) -> Self {
         SyncRouteSession {
             my_peer_id,
             dst_peer_id,
-            dst_saved_peer_info_versions: DashMap::new(),
-            dst_saved_conn_info_version: DashMap::new(),
-            dst_saved_foreign_network_versions: DashMap::new(),
+            dst_saved_peer_info_versions: scope.new_map(),
+            dst_saved_conn_info_version: scope.new_map(),
+            dst_saved_foreign_network_versions: scope.new_map(),
 
             unreachable_peers_for_peer_info: parking_lot::Mutex::new(BTreeMap::new()),
             unreachable_peers_for_conn_info: parking_lot::Mutex::new(BTreeMap::new()),
@@ -2121,30 +2121,31 @@ impl Debug for PeerRouteServiceImpl {
 
 impl PeerRouteServiceImpl {
     fn new(my_peer_id: PeerId, global_ctx: ArcGlobalCtx) -> Self {
+        let scope = MapScope::for_network(&global_ctx);
         PeerRouteServiceImpl {
             my_peer_id,
             my_peer_route_id: rand::random(),
             global_ctx,
-            sessions: DashMap::new(),
+            sessions: scope.new_map(),
 
             interface: Mutex::new(None),
 
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
-            route_table: RouteTable::new(),
-            route_table_with_cost: RouteTable::new(),
-            foreign_network_owner_map: DashMap::new(),
-            foreign_network_my_peer_id_map: DashMap::new(),
+            route_table: RouteTable::new(scope),
+            route_table_with_cost: RouteTable::new(scope),
+            foreign_network_owner_map: scope.new_map(),
+            foreign_network_my_peer_id_map: scope.new_map(),
 
             synced_route_info: SyncedRouteInfo {
                 peer_infos: RwLock::new(OrderedHashMap::new()),
-                raw_peer_infos: DashMap::new(),
+                raw_peer_infos: scope.new_map(),
                 conn_map: RwLock::new(OrderedHashMap::new()),
-                foreign_network: DashMap::new(),
-                group_trust_map: DashMap::new(),
-                group_trust_map_cache: DashMap::new(),
-                trusted_credential_pubkeys: DashMap::new(),
-                non_reusable_credential_owners: DashMap::new(),
+                foreign_network: scope.new_map(),
+                group_trust_map: scope.new_map(),
+                group_trust_map_cache: scope.new_map(),
+                trusted_credential_pubkeys: scope.new_map(),
+                non_reusable_credential_owners: scope.new_map(),
                 version: AtomicVersion::new(),
             },
             public_ipv6_service: std::sync::Mutex::new(Weak::new()),
@@ -2204,7 +2205,10 @@ impl PeerRouteServiceImpl {
     fn get_or_create_session(&self, dst_peer_id: PeerId) -> Arc<SyncRouteSession> {
         self.sessions
             .entry(dst_peer_id)
-            .or_insert_with(|| Arc::new(SyncRouteSession::new(self.my_peer_id, dst_peer_id)))
+            .or_insert_with(|| {
+                let scope = MapScope::for_network(&self.global_ctx);
+                Arc::new(SyncRouteSession::new(self.my_peer_id, dst_peer_id, scope))
+            })
             .value()
             .clone()
     }
@@ -4273,6 +4277,28 @@ mod tests {
 
         fn my_peer_id(&self) -> PeerId {
             self.my_peer_id
+        }
+    }
+
+    #[tokio::test]
+    async fn only_foreign_networks_limit_route_table_shards() {
+        use dashmap::Map;
+
+        let default = DashMap::<PeerId, ()>::new()._shard_count();
+        for (is_public_server, expected) in [(false, default), (true, default.min(8))] {
+            let ctx = get_mock_global_ctx();
+            let mut flags = ctx.get_feature_flags();
+            flags.is_public_server = is_public_server;
+            ctx.set_base_advertised_feature_flags(flags);
+
+            let service = PeerRouteServiceImpl::new(1, ctx);
+            let session = service.get_or_create_session(2);
+            assert_eq!(service.route_table.peer_infos._shard_count(), expected);
+            assert_eq!(service.sessions._shard_count(), expected);
+            assert_eq!(
+                session.dst_saved_peer_info_versions._shard_count(),
+                expected
+            );
         }
     }
 

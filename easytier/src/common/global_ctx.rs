@@ -35,6 +35,7 @@ use crossbeam::atomic::AtomicCell;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use socket2::Protocol;
+use tokio::sync::watch;
 
 pub type NetworkIdentity = crate::common::config::NetworkIdentity;
 
@@ -229,6 +230,8 @@ pub struct GlobalCtx {
     base_feature_flags: AtomicCell<PeerFeatureFlag>,
 
     feature_flags: AtomicCell<PeerFeatureFlag>,
+    // Foreign networks only need the latest preference, not every connection event.
+    avoid_relay_data_updates: watch::Sender<bool>,
 
     token_bucket_manager: TokenBucketManager,
 
@@ -342,6 +345,7 @@ impl GlobalCtx {
             base_feature_flags: AtomicCell::new(base_feature_flags),
 
             feature_flags: AtomicCell::new(feature_flags),
+            avoid_relay_data_updates: watch::Sender::new(feature_flags.avoid_relay_data),
 
             token_bucket_manager: TokenBucketManager::new(),
 
@@ -357,6 +361,11 @@ impl GlobalCtx {
 
     pub fn subscribe(&self) -> EventBusSubscriber {
         self.event_bus.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_receiver_count(&self) -> usize {
+        self.event_bus.receiver_count()
     }
 
     pub fn issue_event(&self, event: GlobalCtxEvent) {
@@ -539,6 +548,7 @@ impl GlobalCtx {
             self.base_feature_flags.load(),
         ));
         self.flags.store(Arc::new(flags));
+        self.publish_avoid_relay_data();
     }
 
     pub fn flags_arc(&self) -> Arc<Flags> {
@@ -601,6 +611,17 @@ impl GlobalCtx {
         self.feature_flags.load()
     }
 
+    pub(crate) fn subscribe_avoid_relay_data(&self) -> watch::Receiver<bool> {
+        self.avoid_relay_data_updates.subscribe()
+    }
+
+    fn publish_avoid_relay_data(&self) {
+        self.avoid_relay_data_updates.send_if_modified(|previous| {
+            let current = self.get_feature_flags().avoid_relay_data;
+            std::mem::replace(previous, current) != current
+        });
+    }
+
     /// Replace the runtime/base advertised flags as a complete snapshot.
     ///
     /// This is intended for foreign scoped contexts that inherit an already
@@ -615,6 +636,7 @@ impl GlobalCtx {
                 flags.as_ref(),
                 feature_flags,
             ));
+        self.publish_avoid_relay_data();
     }
 
     /// Set the avoid-relay preference that is independent of disable_relay_data.
@@ -630,6 +652,7 @@ impl GlobalCtx {
         let previous = feature_flags.avoid_relay_data;
         feature_flags.avoid_relay_data = avoid_relay_data || self.flags.load().disable_relay_data;
         self.feature_flags.store(feature_flags);
+        self.publish_avoid_relay_data();
         previous != feature_flags.avoid_relay_data
     }
 
@@ -647,6 +670,7 @@ impl GlobalCtx {
 
         feature_flags.ipv6_public_addr_provider = enabled;
         self.feature_flags.store(feature_flags);
+        self.publish_avoid_relay_data();
         true
     }
 
@@ -854,6 +878,26 @@ pub mod tests {
             network_name,
             TrustedKeySource::OspfCredential,
         ));
+    }
+
+    #[tokio::test]
+    async fn relay_notifications_only_track_effective_changes() {
+        let ctx = GlobalCtx::new(TomlConfigLoader::default());
+        ctx.set_avoid_relay_data_preference(true);
+        let mut preference = ctx.subscribe_avoid_relay_data();
+        assert!(*preference.borrow_and_update());
+
+        let mut flags = ctx.get_flags();
+        flags.disable_relay_data = true;
+        ctx.set_flags(flags);
+        ctx.set_avoid_relay_data_preference(false);
+        assert!(!preference.has_changed().unwrap());
+
+        let mut flags = ctx.get_flags();
+        flags.disable_relay_data = false;
+        ctx.set_flags(flags);
+        assert!(preference.has_changed().unwrap());
+        assert!(!*preference.borrow_and_update());
     }
 
     #[tokio::test]

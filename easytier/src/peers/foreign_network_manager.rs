@@ -636,17 +636,20 @@ impl ForeignNetworkEntry {
         let parent_global_ctx = self.parent_global_ctx.clone();
         let global_ctx = self.global_ctx.clone();
         let relay_data = self.relay_data;
+        let mut relay_preference = parent_global_ctx.subscribe_avoid_relay_data();
         self.tasks.lock().await.spawn(async move {
-            let mut parent_events = parent_global_ctx.subscribe();
             loop {
+                // Mark the observed version before syncing, so a concurrent
+                // preference change remains pending for the next iteration.
+                relay_preference.borrow_and_update();
                 ForeignNetworkEntry::sync_parent_relay_data_feature_flag(
                     &parent_global_ctx,
                     &global_ctx,
                     relay_data,
                 );
 
-                if parent_events.recv().await.is_err() {
-                    parent_events = parent_global_ctx.subscribe();
+                if relay_preference.changed().await.is_err() {
+                    break;
                 }
             }
         });
@@ -1991,12 +1994,14 @@ pub mod tests {
         );
         assert!(!entry.global_ctx.get_feature_flags().avoid_relay_data);
 
+        let receivers = global_ctx.event_receiver_count();
         entry.run_parent_feature_flag_sync_routine().await;
+        tokio::task::yield_now().await;
+        assert_eq!(global_ctx.event_receiver_count(), receivers);
 
         let mut flags = global_ctx.get_flags();
         flags.disable_relay_data = true;
         global_ctx.set_flags(flags);
-        global_ctx.issue_event(GlobalCtxEvent::ConfigPatched(Default::default()));
 
         wait_for_condition(
             || async { entry.global_ctx.get_feature_flags().avoid_relay_data },
@@ -2007,7 +2012,6 @@ pub mod tests {
         let mut flags = global_ctx.get_flags();
         flags.disable_relay_data = false;
         global_ctx.set_flags(flags);
-        global_ctx.issue_event(GlobalCtxEvent::ConfigPatched(Default::default()));
 
         wait_for_condition(
             || async { !entry.global_ctx.get_feature_flags().avoid_relay_data },

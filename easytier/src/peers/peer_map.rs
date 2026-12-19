@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    PacketRecvChan,
+    MapScope, PacketRecvChan,
     peer::Peer,
     peer_conn::{PeerConn, PeerConnId},
     route_trait::{ArcRoute, NextHopPolicy},
@@ -40,10 +40,11 @@ pub struct PeerMap {
 
 impl PeerMap {
     pub fn new(packet_send: PacketRecvChan, global_ctx: ArcGlobalCtx, my_peer_id: PeerId) -> Self {
+        let scope = MapScope::for_network(&global_ctx);
         PeerMap {
             global_ctx,
             my_peer_id,
-            peer_map: DashMap::new(),
+            peer_map: scope.new_map(),
             packet_send,
             routes: RwLock::new(Vec::new()),
             alive_client_urls: Arc::new(Mutex::new(multimap::MultiMap::new())),

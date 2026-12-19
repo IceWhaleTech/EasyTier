@@ -9,7 +9,7 @@ use tokio::{select, sync::mpsc};
 use tracing::Instrument;
 
 use super::{
-    PacketRecvChan,
+    MapScope, PacketRecvChan,
     peer_conn::{PeerConn, PeerConnId},
 };
 use crate::{common::shrink_dashmap, proto::api::instance::PeerConnInfo};
@@ -51,7 +51,7 @@ impl Peer {
         packet_recv_chan: PacketRecvChan,
         global_ctx: ArcGlobalCtx,
     ) -> Self {
-        let conns: ConnMap = Arc::new(DashMap::new());
+        let conns: ConnMap = Arc::new(MapScope::Peer.new_map());
         let (close_event_sender, mut close_event_receiver) = mpsc::channel(10);
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
         let peer_identity_type = Arc::new(AtomicCell::new(None));

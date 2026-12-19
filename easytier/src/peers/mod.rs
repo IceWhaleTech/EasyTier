@@ -28,7 +28,41 @@ pub mod peer_task;
 #[cfg(test)]
 pub mod tests;
 
-use crate::tunnel::packet_def::ZCPacket;
+use std::{hash::Hash, sync::LazyLock};
+
+use dashmap::DashMap;
+
+use crate::{common::global_ctx::GlobalCtx, tunnel::packet_def::ZCPacket};
+
+#[derive(Clone, Copy)]
+enum MapScope {
+    MainNetwork,
+    ForeignNetwork,
+    Peer,
+}
+
+impl MapScope {
+    fn for_network(ctx: &GlobalCtx) -> Self {
+        if ctx.get_feature_flags().is_public_server {
+            Self::ForeignNetwork
+        } else {
+            Self::MainNetwork
+        }
+    }
+
+    fn new_map<K: Eq + Hash, V>(self) -> DashMap<K, V> {
+        match self {
+            Self::MainNetwork => DashMap::new(),
+            Self::ForeignNetwork | Self::Peer => {
+                // Relays allocate many small maps. Keep four shards on one CPU and eight otherwise.
+                static SHARDS: LazyLock<usize> = LazyLock::new(|| {
+                    (std::thread::available_parallelism().map_or(1, usize::from) * 4).min(8)
+                });
+                DashMap::with_shard_amount(*SHARDS)
+            }
+        }
+    }
+}
 
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]

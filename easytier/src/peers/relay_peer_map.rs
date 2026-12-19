@@ -6,6 +6,7 @@ use snow::params::NoiseParams;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::{Duration, timeout};
 
+use super::MapScope;
 use crate::peers::foreign_network_client::ForeignNetworkClient;
 use crate::{
     common::error::Error,
@@ -65,6 +66,7 @@ impl RelayPeerMap {
         my_peer_id: PeerId,
         peer_session_store: Arc<PeerSessionStore>,
     ) -> Arc<Self> {
+        let scope = MapScope::for_network(&global_ctx);
         let is_secure_mode_enabled = global_ctx
             .config
             .get_secure_mode()
@@ -80,10 +82,10 @@ impl RelayPeerMap {
             global_ctx,
             my_peer_id,
             peer_session_store,
-            states: DashMap::new(),
-            pending_handshakes: DashMap::new(),
-            handshake_locks: DashMap::new(),
-            pending_packets: DashMap::new(),
+            states: scope.new_map(),
+            pending_handshakes: scope.new_map(),
+            handshake_locks: scope.new_map(),
+            pending_packets: scope.new_map(),
             is_secure_mode_enabled,
         })
     }
