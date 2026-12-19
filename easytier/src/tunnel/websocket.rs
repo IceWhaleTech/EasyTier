@@ -81,6 +81,7 @@ static TRUSTED_PROXIES: LazyLock<Vec<IpNetwork>> = LazyLock::new(|| {
 pub struct WsTunnelListener {
     addr: url::Url,
     listener: Option<TcpListener>,
+    qos_enabled: bool,
     tls_acceptor: Option<TlsAcceptor>,
     handshakes: JoinSet<Result<Box<dyn Tunnel>, TunnelError>>,
 }
@@ -97,9 +98,15 @@ impl std::fmt::Debug for WsTunnelListener {
 impl WsTunnelListener {
     const MAX_PENDING_HANDSHAKES: usize = 512;
 
+    pub fn with_qos(mut self, enabled: bool) -> Self {
+        self.qos_enabled = enabled;
+        self
+    }
+
     pub fn new(addr: url::Url) -> Self {
         WsTunnelListener {
             addr,
+            qos_enabled: true,
             listener: None,
             tls_acceptor: None,
             handshakes: JoinSet::new(),
@@ -120,8 +127,10 @@ impl WsTunnelListener {
         addr: url::Url,
         stream: TcpStream,
         tls_acceptor: Option<TlsAcceptor>,
+        qos_enabled: bool,
     ) -> Result<Box<dyn Tunnel>, TunnelError> {
         stream.set_nodelay(true)?;
+        super::qos::configure_tcp(&stream, qos_enabled);
         let peer_addr = stream.peer_addr()?;
         let mut remote_addr =
             super::build_url_from_socket_addr(&peer_addr.to_string(), addr.scheme());
@@ -220,10 +229,11 @@ impl TunnelListener for WsTunnelListener {
                     let (stream, _) = accepted?;
                     let addr = self.addr.clone();
                     let tls_acceptor = self.tls_acceptor.clone();
+                    let qos_enabled = self.qos_enabled;
                     self.handshakes.spawn(async move {
                         timeout(
                             Duration::from_secs(3),
-                            Self::try_accept(addr, stream, tls_acceptor),
+                            Self::try_accept(addr, stream, tls_acceptor, qos_enabled),
                         )
                         .await?
                     });
@@ -243,12 +253,19 @@ pub struct WsTunnelConnector {
     resolved_addr: Option<SocketAddr>,
 
     bind_addrs: Vec<SocketAddr>,
+    qos_enabled: bool,
 }
 
 impl WsTunnelConnector {
+    pub fn with_qos(mut self, enabled: bool) -> Self {
+        self.qos_enabled = enabled;
+        self
+    }
+
     pub fn new(addr: url::Url) -> Self {
         WsTunnelConnector {
             addr,
+            qos_enabled: true,
             ip_version: IpVersion::Both,
             resolved_addr: None,
 
@@ -260,9 +277,11 @@ impl WsTunnelConnector {
         addr: url::Url,
         socket_addr: SocketAddr,
         tcp_socket: TcpSocket,
+        qos_enabled: bool,
     ) -> Result<Box<dyn Tunnel>, TunnelError> {
         let is_wss = is_wss(&addr)?;
         let stream = tcp_socket.connect(socket_addr).await?;
+        super::qos::configure_tcp(&stream, qos_enabled);
         if let Err(error) = stream.set_nodelay(true) {
             tracing::warn!(?error, "set_nodelay fail in ws connect");
         }
@@ -316,7 +335,7 @@ impl WsTunnelConnector {
         } else {
             TcpSocket::new_v6()?
         };
-        Self::connect_with(self.addr.clone(), addr, socket).await
+        Self::connect_with(self.addr.clone(), addr, socket, self.qos_enabled).await
     }
 
     async fn connect_with_custom_bind(
@@ -328,7 +347,12 @@ impl WsTunnelConnector {
         for bind_addr in self.bind_addrs.iter() {
             tracing::info!(?bind_addr, ?addr, "bind addr");
             match bind().addr(*bind_addr).only_v6(true).call() {
-                Ok(socket) => futures.push(Self::connect_with(self.addr.clone(), addr, socket)),
+                Ok(socket) => futures.push(Self::connect_with(
+                    self.addr.clone(),
+                    addr,
+                    socket,
+                    self.qos_enabled,
+                )),
                 Err(error) => {
                     tracing::error!(?bind_addr, ?addr, ?error, "bind addr fail");
                     continue;

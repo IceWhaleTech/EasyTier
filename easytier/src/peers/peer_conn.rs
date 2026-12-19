@@ -362,7 +362,11 @@ impl PeerConn {
         let throughput = peer_conn_tunnel_filter.filter_output();
         let filter_chain = TunnelFilterChain::new(session_filter.clone(), peer_conn_tunnel_filter);
         let peer_conn_tunnel = TunnelWithFilter::new(tunnel, filter_chain);
-        let mut mpsc_tunnel = MpscTunnel::new(peer_conn_tunnel, Some(Duration::from_secs(7)));
+        let mut mpsc_tunnel = MpscTunnel::new_with_qos(
+            peer_conn_tunnel,
+            Some(Duration::from_secs(7)),
+            !flags.disable_qos,
+        );
 
         let (recv, sink) = (mpsc_tunnel.get_stream(), mpsc_tunnel.get_sink());
 
@@ -466,6 +470,11 @@ impl PeerConn {
             }
         };
 
+        if rsp.hop_compact {
+            return Err(Error::WaitRespError(
+                "compact credit frame before handshake negotiation".to_owned(),
+            ));
+        }
         *need_retry = true;
         let rsp_len = rsp.buf_len() as u64;
 
@@ -527,7 +536,7 @@ impl PeerConn {
             magic: MAGIC,
             my_peer_id: self.my_peer_id,
             version: VERSION,
-            features: Vec::new(),
+            features: self.qos_features(),
             network_name: network.network_name.clone(),
             ..Default::default()
         };
@@ -613,6 +622,11 @@ impl PeerConn {
                 }
             };
 
+            if pkt.hop_compact {
+                return Err(Error::WaitRespError(
+                    "compact credit frame before handshake negotiation".to_owned(),
+                ));
+            }
             let Some(peer_mgr_hdr) = pkt.peer_manager_header() else {
                 continue;
             };
@@ -1283,6 +1297,7 @@ impl PeerConn {
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError("peer id conflict".to_owned()))
         } else {
+            self.negotiate_qos();
             Ok(())
         }
     }
@@ -1318,7 +1333,36 @@ impl PeerConn {
                 "peer id conflict, are you connecting to yourself?".to_owned(),
             ))
         } else {
+            self.negotiate_qos();
             Ok(())
+        }
+    }
+
+    fn qos_features(&self) -> Vec<String> {
+        if self.global_ctx.flags_arc().disable_qos {
+            return Vec::new();
+        }
+        let mut features = vec!["qos-flow-hint".to_owned()];
+        if self
+            .tunnel_info
+            .as_ref()
+            .is_some_and(|i| matches!(i.tunnel_type.as_str(), "tcp" | "ws" | "wss"))
+        {
+            if crate::tunnel::qos::credit_enabled() {
+                features.extend(crate::tunnel::qos::credit_features());
+            }
+        }
+        features
+    }
+
+    fn negotiate_qos(&self) {
+        if let Some(info) = &self.info {
+            let reliable = self
+                .tunnel_info
+                .as_ref()
+                .is_some_and(|i| matches!(i.tunnel_type.as_str(), "tcp" | "ws" | "wss"));
+            self.sink
+                .negotiate(self.my_peer_id, info.my_peer_id, &info.features, reliable);
         }
     }
 
@@ -1392,6 +1436,14 @@ impl PeerConn {
                     }
 
                     let mut zc_packet = ret.unwrap();
+                    match sink.receive(&mut zc_packet) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            task_ret = Err(error);
+                            break;
+                        }
+                    }
                     let buf_len = zc_packet.buf_len() as u64;
                     let Some(peer_mgr_hdr) = zc_packet.mut_peer_manager_header() else {
                         tracing::error!(
@@ -1641,6 +1693,200 @@ pub mod tests {
             )
             .map(|metric| metric.value)
             .unwrap_or(0)
+    }
+
+    // Exercise the actual handshake/codec/recv loop with the final protocol
+    // and with an unsupported peer's unframed fallback.
+    #[cfg(feature = "websocket")]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn peer_conn_qos_bidirectional_relay_data(
+        #[values("tcp", "ws")] protocol: &str,
+        #[values(true, false)] supports_credit: bool,
+        #[values(true, false)] qos_enabled: bool,
+    ) {
+        use crate::tunnel::{TunnelConnector, TunnelListener, filter::TunnelFilter};
+        struct Features(bool);
+        impl TunnelFilter for Features {
+            type FilterOutput = ();
+            fn filter_output(&self) {}
+            fn before_send(&self, packet: ZCPacket) -> Option<ZCPacket> {
+                if self.0
+                    || packet.hop_compact
+                    || packet.peer_manager_header()?.packet_type != PacketType::HandShake as u8
+                {
+                    return Some(packet);
+                }
+                let mut request = HandshakeRequest::decode(packet.payload()).unwrap();
+                request.features.retain(|f| !f.starts_with("qos-"));
+                let header = packet.peer_manager_header().unwrap();
+                let mut updated = ZCPacket::new_with_payload(&request.encode_to_vec());
+                updated.fill_peer_manager_hdr(
+                    header.from_peer_id.get(),
+                    header.to_peer_id.get(),
+                    header.packet_type,
+                );
+                Some(updated)
+            }
+        }
+        let url: url::Url = format!("{protocol}://127.0.0.1:0").parse().unwrap();
+        let mut listener: Box<dyn TunnelListener> = if protocol == "tcp" {
+            Box::new(crate::tunnel::tcp::TcpTunnelListener::new(url))
+        } else {
+            Box::new(crate::tunnel::websocket::WsTunnelListener::new(url))
+        };
+        listener.listen().await.unwrap();
+        let mut connector: Box<dyn TunnelConnector> = if protocol == "tcp" {
+            Box::new(crate::tunnel::tcp::TcpTunnelConnector::new(
+                listener.local_url(),
+            ))
+        } else {
+            Box::new(crate::tunnel::websocket::WsTunnelConnector::new(
+                listener.local_url(),
+            ))
+        };
+        let (client, server) = tokio::join!(connector.connect(), listener.accept());
+        let sessions = Arc::new(PeerSessionStore::new());
+        let client_ctx = get_mock_global_ctx();
+        let mut flags = client_ctx.get_flags();
+        flags.disable_qos = !qos_enabled;
+        client_ctx.set_flags(flags);
+        let mut client = PeerConn::new(
+            1,
+            client_ctx,
+            Box::new(TunnelWithFilter::new(
+                client.unwrap(),
+                Features(supports_credit),
+            )),
+            sessions.clone(),
+        );
+        let server_ctx = get_mock_global_ctx();
+        let mut server_flags = server_ctx.get_flags();
+        server_flags.disable_qos = !qos_enabled;
+        server_ctx.set_flags(server_flags);
+        let mut server = PeerConn::new(
+            2,
+            server_ctx,
+            Box::new(TunnelWithFilter::new(
+                server.unwrap(),
+                Features(supports_credit),
+            )),
+            sessions,
+        );
+        let (a, b) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server()
+        );
+        a.unwrap();
+        b.unwrap();
+        let (tx_a, mut rx_a) = create_packet_recv_chan();
+        let (tx_b, mut rx_b) = create_packet_recv_chan();
+        client.start_recv_loop(tx_a).await;
+        server.start_recv_loop(tx_b).await;
+        async fn send(peer: &PeerConn, from: u32, to: u32) {
+            for index in 0..96u8 {
+                let kind = if index % 3 == 1 {
+                    PacketType::KcpSrc
+                } else {
+                    PacketType::Data
+                };
+                let mut packet = ZCPacket::new_with_payload(&[index; 512]);
+                packet.fill_peer_manager_hdr(from, to, kind as u8);
+                if index % 3 == 2 {
+                    packet = ZCPacket::new_for_foreign_network(&"lab".to_owned(), to, &packet);
+                    packet.fill_peer_manager_hdr(from, to, PacketType::ForeignNetworkPacket as u8);
+                }
+                peer.send_msg(packet).await.unwrap();
+            }
+        }
+        async fn receive(rx: &mut crate::peers::PacketRecvChanReceiver, supports_credit: bool) {
+            let mut seen = [false; 96];
+            for _ in 0..96 {
+                let packet = recv_packet_from_chan(rx).await.unwrap();
+                let kind = packet.peer_manager_header().unwrap().packet_type;
+                assert_eq!(packet.recv_credit.is_some(), supports_credit);
+                let packet = if kind == PacketType::ForeignNetworkPacket as u8 {
+                    packet.foreign_network_packet()
+                } else {
+                    packet
+                };
+                let index = usize::from(packet.payload()[0]);
+                assert!(!seen[index]);
+                seen[index] = true;
+                assert_eq!(packet.payload(), &[index as u8; 512]);
+            }
+            assert!(seen.into_iter().all(|received| received));
+        }
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                send(&client, 1, 2),
+                send(&server, 2, 1),
+                receive(&mut rx_a, supports_credit && qos_enabled),
+                receive(&mut rx_b, supports_credit && qos_enabled)
+            );
+        })
+        .await
+        .unwrap();
+        assert!(!client.get_close_notifier().is_closed());
+        assert!(!server.get_close_notifier().is_closed());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn peer_conn_qos_rejects_compact_before_plain_handshake(
+        #[values(1usize, 40)] body_len: usize,
+    ) {
+        use crate::tunnel::{TunnelConnector, TunnelListener};
+        use futures::SinkExt as _;
+        let (client, server) = create_ring_tunnel_pair();
+        let peer_ctx = get_mock_global_ctx();
+        let mut peer_flags = peer_ctx.get_flags();
+        peer_flags.disable_qos = false;
+        peer_ctx.set_flags(peer_flags);
+        let peer = PeerConn::new(
+            1,
+            peer_ctx,
+            Box::new(client),
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (_recv, mut send) = server.split();
+        let mut packet = ZCPacket::new_from_buf(
+            bytes::BytesMut::from(vec![0; body_len].as_slice()),
+            crate::tunnel::packet_def::ZCPacketType::DummyTunnel,
+        );
+        packet.hop_compact = true;
+        send.send(packet).await.unwrap();
+        let result = timeout(Duration::from_millis(100), peer.wait_handshake_loop()).await;
+        assert!(matches!(result, Ok(Err(Error::WaitRespError(message)))
+            if message.contains("compact credit frame before handshake")));
+
+        let mut listener =
+            crate::tunnel::tcp::TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let mut connector = crate::tunnel::tcp::TcpTunnelConnector::new(listener.local_url());
+        let (c, s) = tokio::join!(connector.connect(), listener.accept());
+        let ps = Arc::new(PeerSessionStore::new());
+        let id = new_peer_id();
+        let client_ctx = get_mock_global_ctx();
+        let mut client_flags = client_ctx.get_flags();
+        client_flags.disable_qos = false;
+        client_ctx.set_flags(client_flags);
+        let server_ctx = get_mock_global_ctx();
+        let mut server_flags = server_ctx.get_flags();
+        server_flags.disable_qos = false;
+        server_ctx.set_flags(server_flags);
+        let mut client = PeerConn::new(id, client_ctx, c.unwrap(), ps.clone());
+        let mut server = PeerConn::new(id, server_ctx, s.unwrap(), ps);
+        let (c_ret, s_ret) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server()
+        );
+        assert!(c_ret.is_err() && s_ret.is_err());
+        for peer in [&client, &server] {
+            let mut packet = ZCPacket::new_with_payload(&[0]);
+            packet.hop_compact = true;
+            assert!(peer.sink.receive(&mut packet).is_err());
+        }
     }
 
     #[tokio::test]

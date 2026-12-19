@@ -18,6 +18,7 @@ pub struct TCPTunnelHeader {
     pub len: U32<DefaultEndian>,
 }
 pub const TCP_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<TCPTunnelHeader>();
+pub const TCP_COMPACT_CREDIT_FLAG: u32 = 1 << 31;
 
 #[derive(AsBytes, FromZeroes, Clone, Debug)]
 #[repr(u8)]
@@ -102,7 +103,7 @@ bitflags::bitflags! {
         const NO_PROXY = 0b0000_1000;
         const COMPRESSED = 0b0001_0000;
         // deprecated flags, can be reused.
-        // const KCP_SRC_MODIFIED = 0b0010_0000;
+        const FLOW_HINT = 0b0010_0000;
         // const QUIC_SRC_MODIFIED = 0b1000_0000;
         const NOT_SEND_TO_TUN = 0b0100_0000;
 
@@ -124,6 +125,21 @@ pub struct PeerManagerHeader {
 pub const PEER_MANAGER_HEADER_SIZE: usize = std::mem::size_of::<PeerManagerHeader>();
 
 impl PeerManagerHeader {
+    pub fn flow_hint(&self) -> u8 {
+        if self.flags & PeerManagerHeaderFlags::FLOW_HINT.bits() != 0 {
+            self.reserved
+        } else {
+            0
+        }
+    }
+    pub fn set_flow_hint(&mut self, hint: u8) {
+        self.reserved = hint;
+        if hint == 0 {
+            self.flags &= !PeerManagerHeaderFlags::FLOW_HINT.bits();
+        } else {
+            self.flags |= PeerManagerHeaderFlags::FLOW_HINT.bits();
+        }
+    }
     pub fn is_encrypted(&self) -> bool {
         PeerManagerHeaderFlags::from_bits(self.flags)
             .unwrap()
@@ -453,6 +469,9 @@ impl ZCPacketType {
 pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
+    pub(crate) recv_credit: Option<std::sync::Arc<super::qos::ReceiveCredit>>,
+    pub(crate) scheduling_flow: Option<u64>,
+    pub(crate) hop_compact: bool,
 }
 
 impl ZCPacket {
@@ -468,6 +487,9 @@ impl ZCPacket {
         Self {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
+            recv_credit: None,
+            scheduling_flow: None,
+            hop_compact: false,
         }
     }
 
@@ -475,6 +497,9 @@ impl ZCPacket {
         Self {
             inner: buf,
             packet_type,
+            recv_credit: None,
+            scheduling_flow: None,
+            hop_compact: false,
         }
     }
 
@@ -527,6 +552,8 @@ impl ZCPacket {
         hdr.packet_type = PacketType::ForeignNetworkPacket as u8;
         hdr.len.set(total_payload_len as u32);
 
+        ret.recv_credit = foreign_zc_packet.recv_credit.clone();
+        ret.scheduling_flow = foreign_zc_packet.scheduling_flow;
         ret
     }
 
@@ -632,6 +659,9 @@ impl ZCPacket {
     }
 
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
+        if packet_type != PacketType::ForeignNetworkPacket as u8 {
+            self.scheduling_flow = None;
+        }
         let payload_len = self.payload_len();
         let hdr = self.mut_peer_manager_header().unwrap();
         hdr.from_peer_id.set(from_peer_id);
@@ -639,6 +669,7 @@ impl ZCPacket {
         hdr.packet_type = packet_type;
         hdr.flags = 0;
         hdr.forward_counter = 1;
+        hdr.reserved = 0;
         hdr.len.set(payload_len as u32);
     }
 
@@ -688,7 +719,7 @@ impl ZCPacket {
 
         tracing::trace!(?self.packet_type, ?target_packet_type, ?new_offset, "convert zc packet type");
 
-        if new_offset == INVALID_OFFSET {
+        self.inner = if new_offset == INVALID_OFFSET {
             // copy peer manager header and payload to new buffer
             let tunnel_payload = self.tunnel_payload();
             let new_pm_offset = target_packet_type
@@ -697,10 +728,12 @@ impl ZCPacket {
             let mut buf = BytesMut::with_capacity(new_pm_offset + tunnel_payload.len());
             unsafe { buf.set_len(new_pm_offset) };
             buf.extend_from_slice(tunnel_payload);
-            return Self::new_from_buf(buf, target_packet_type);
-        }
-
-        Self::new_from_buf(self.inner.split_off(new_offset), target_packet_type)
+            buf
+        } else {
+            self.inner.split_off(new_offset)
+        };
+        self.packet_type = target_packet_type;
+        self
     }
 
     pub fn into_bytes(self) -> Bytes {
@@ -730,26 +763,30 @@ impl ZCPacket {
         }
     }
 
-    pub fn foreign_network_inner_packet_type(&self) -> Option<u8> {
+    pub(crate) fn foreign_network_inner_header(&self) -> Option<&PeerManagerHeader> {
         if self.peer_manager_header()?.packet_type != PacketType::ForeignNetworkPacket as u8 {
             return None;
         }
-
         let payload = self.payload();
         let hdr = ForeignNetworkPacketHeader::ref_from_prefix(payload)?;
-        let inner_packet = payload.get(hdr.get_header_len()..)?;
-        PeerManagerHeader::ref_from_prefix(inner_packet).map(|hdr| hdr.packet_type)
+        PeerManagerHeader::ref_from_prefix(payload.get(hdr.get_header_len()..)?)
+    }
+
+    pub fn foreign_network_inner_packet_type(&self) -> Option<u8> {
+        self.foreign_network_inner_header()
+            .map(|hdr| hdr.packet_type)
     }
 
     pub fn foreign_network_packet(mut self) -> Self {
         let hdr = self.foreign_network_hdr().unwrap();
         let foreign_hdr_len = hdr.get_header_len();
 
-        Self::new_from_buf(
-            self.inner
-                .split_off(foreign_hdr_len + self.payload_offset()),
-            ZCPacketType::DummyTunnel,
-        )
+        self.inner = self
+            .inner
+            .split_off(foreign_hdr_len + self.payload_offset());
+        self.packet_type = ZCPacketType::DummyTunnel;
+        self.hop_compact = false;
+        self
     }
 
     pub fn get_src_peer_id(&self) -> Option<u32> {

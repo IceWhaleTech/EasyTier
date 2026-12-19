@@ -542,6 +542,10 @@ struct NetworkOptions {
     )]
     enable_kcp_proxy: Option<bool>,
 
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+        help = t!("core_clap.disable_qos").to_string())]
+    disable_qos: Option<bool>,
+
     #[arg(
         long,
         env = "ET_DISABLE_KCP_INPUT",
@@ -1127,6 +1131,7 @@ impl NetworkOptions {
         }
         f.bind_device = self.bind_device.unwrap_or(f.bind_device);
         f.enable_kcp_proxy = self.enable_kcp_proxy.unwrap_or(f.enable_kcp_proxy);
+        f.disable_qos = self.disable_qos.unwrap_or(f.disable_qos);
         f.disable_kcp_input = self.disable_kcp_input.unwrap_or(f.disable_kcp_input);
         f.enable_quic_proxy = self.enable_quic_proxy.unwrap_or(f.enable_quic_proxy);
         f.disable_quic_input = self.disable_quic_input.unwrap_or(f.disable_quic_input);
@@ -1641,6 +1646,28 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qos_cli_preserves_config_unless_explicitly_overridden() {
+        let cfg = TomlConfigLoader::new_from_str("[flags]\ndisable_qos = true\n").unwrap();
+        let apply = |args: &[&str]| {
+            Cli::try_parse_from(args)
+                .unwrap()
+                .network_options
+                .merge_into(&cfg)
+                .unwrap();
+            cfg.get_flags().disable_qos
+        };
+        assert!(apply(&["easytier-core"]));
+        assert!(!apply(&["easytier-core", "--disable-qos", "false"]));
+        assert!(apply(&["easytier-core", "--disable-qos"]));
+        assert!(
+            TomlConfigLoader::new_from_str("")
+                .unwrap()
+                .get_flags()
+                .disable_qos
+        );
+    }
 
     #[test]
     fn test_parse_listeners() {

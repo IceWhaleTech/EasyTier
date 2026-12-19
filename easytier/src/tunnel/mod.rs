@@ -21,6 +21,7 @@ pub mod common;
 pub mod filter;
 pub mod mpsc;
 pub mod packet_def;
+pub mod qos;
 pub mod ring;
 pub mod stats;
 pub mod tcp;

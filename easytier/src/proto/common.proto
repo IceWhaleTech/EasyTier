@@ -77,6 +77,8 @@ message FlagsInConfig {
   bool disable_upnp = 40;
   bool disable_relay_data = 41;
   bool enable_udp_broadcast_relay = 42;
+  // Opt out of per-instance userspace scheduling and adaptive hop admission.
+  bool disable_qos = 43;
 }
 
 message RpcDescriptor {

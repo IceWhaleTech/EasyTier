@@ -89,7 +89,8 @@ async fn try_connect_to_remote(
     );
 
     let mut connector =
-        TcpTunnelConnector::new(format!("tcp://{}", a_mapped_addr).parse().unwrap());
+        TcpTunnelConnector::new(format!("tcp://{}", a_mapped_addr).parse().unwrap())
+            .with_qos(!peer_mgr.get_global_ctx().flags_arc().disable_qos);
     connector.set_bind_addrs(vec![bind_addr_for_port(
         local_port,
         a_mapped_addr.is_ipv6(),
@@ -347,7 +348,8 @@ impl TcpHolePunchConnectorData {
         );
 
         let mut listener =
-            TcpTunnelListener::new(format!("tcp://0.0.0.0:{}", local_port).parse().unwrap());
+            TcpTunnelListener::new(format!("tcp://0.0.0.0:{}", local_port).parse().unwrap())
+                .with_qos(!self.peer_mgr.get_global_ctx().flags_arc().disable_qos);
         {
             let _g = self.peer_mgr.get_global_ctx().net_ns.guard();
             listener.listen().await?;

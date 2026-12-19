@@ -18,7 +18,7 @@ use super::{
     packet_def::{TCP_TUNNEL_HEADER_SIZE, TCPTunnelHeader, ZCPacketType},
 };
 use crate::common::netns::NetNS;
-use crate::tunnel::packet_def::{PEER_MANAGER_HEADER_SIZE, ZCPacket};
+use crate::tunnel::packet_def::{PEER_MANAGER_HEADER_SIZE, TCP_COMPACT_CREDIT_FLAG, ZCPacket};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio_stream::StreamExt;
@@ -109,13 +109,16 @@ impl<R> FramedReader<R> {
         }
 
         let header = TCPTunnelHeader::ref_from_prefix(&buf[..]).unwrap();
-        let body_len = header.len.get() as usize;
+        let compact = header.len.get() & TCP_COMPACT_CREDIT_FLAG != 0;
+        let body_len = (header.len.get() & !TCP_COMPACT_CREDIT_FLAG) as usize;
         if body_len > max_packet_size {
             // body is too long
             return Some(Err(TunnelError::InvalidPacket("body too long".to_string())));
         }
 
-        if body_len < PEER_MANAGER_HEADER_SIZE {
+        // Negotiated reliable-hop credit frames can contain only a varint.
+        // The handshake/peer layer still rejects compact frames without negotiation.
+        if body_len == 0 || (!compact && body_len < PEER_MANAGER_HEADER_SIZE) {
             return Some(Err(TunnelError::InvalidPacket(
                 "body too short".to_string(),
             )));
@@ -128,7 +131,9 @@ impl<R> FramedReader<R> {
 
         // extract one packet
         let packet_buf = buf.split_to(TCP_TUNNEL_HEADER_SIZE + body_len);
-        Some(Ok(ZCPacket::new_from_buf(packet_buf, ZCPacketType::TCP)))
+        let mut packet = ZCPacket::new_from_buf(packet_buf, ZCPacketType::TCP);
+        packet.hop_compact = compact;
+        Some(Ok(packet))
     }
 }
 
@@ -198,11 +203,16 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
     fn zcpacket_into_bytes(&self, item: ZCPacket) -> Result<Bytes, TunnelError> {
         let mut item = item.convert_type(ZCPacketType::TCP);
 
-        let tcp_len = PEER_MANAGER_HEADER_SIZE + item.payload_len();
+        let flag = if item.hop_compact {
+            TCP_COMPACT_CREDIT_FLAG
+        } else {
+            0
+        };
+        let tcp_len = u32::try_from(item.tunnel_payload().len()).unwrap() | flag;
         let Some(header) = item.mut_tcp_tunnel_header() else {
             return Err(TunnelError::InvalidPacket("packet too short".to_string()));
         };
-        header.len.set(tcp_len.try_into().unwrap());
+        header.len.set(tcp_len);
 
         Ok(item.into_bytes())
     }
@@ -579,6 +589,23 @@ pub mod tests {
             ret,
             Some(Err(TunnelError::InvalidPacket(msg))) if msg == "body too short"
         ));
+    }
+
+    #[test]
+    fn framed_reader_accepts_only_explicitly_marked_compact_credit_body() {
+        let mut packet = ZCPacket::new_from_buf(
+            BytesMut::from(&[128u8, 8][..]),
+            super::ZCPacketType::DummyTunnel,
+        );
+        packet.hop_compact = true;
+        let bytes = super::ZCPacketToBytes::zcpacket_into_bytes(&super::TcpZCPacketToBytes, packet)
+            .unwrap();
+        let mut buf = BytesMut::from(bytes.as_ref());
+        let decoded = super::FramedReader::<tokio::io::Empty>::extract_one_packet(&mut buf, 2004)
+            .unwrap()
+            .unwrap();
+        assert!(decoded.hop_compact && buf.is_empty());
+        assert_eq!(decoded.tunnel_payload(), &[128, 8]);
     }
 
     pub async fn _tunnel_echo_server(tunnel: Box<dyn super::Tunnel>, once: bool) {

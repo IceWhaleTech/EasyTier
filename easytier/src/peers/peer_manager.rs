@@ -907,7 +907,7 @@ impl PeerManager {
         }
     }
 
-    fn is_relay_data_packet(packet_type: u8) -> bool {
+    pub(crate) fn is_relay_data_packet(packet_type: u8) -> bool {
         is_relay_data_packet_type(packet_type)
     }
 
@@ -1054,6 +1054,7 @@ impl PeerManager {
                                 &encryptor,
                                 &mut ret,
                                 secure_mode_enabled,
+                                !global_ctx.flags_arc().disable_qos,
                             )
                             .await;
                         }
@@ -1472,6 +1473,7 @@ impl PeerManager {
             &self.encryptor,
             &mut msg,
             self.is_secure_mode_enabled,
+            !self.global_ctx.flags_arc().disable_qos,
         )
         .await?;
 
@@ -1654,8 +1656,12 @@ impl PeerManager {
         encryptor: &Arc<dyn Encryptor + 'static>,
         msg: &mut ZCPacket,
         secure_mode_enabled: bool,
+        qos_enabled: bool,
     ) -> Result<(), Error> {
         let compressor = DefaultCompressor {};
+        if qos_enabled {
+            crate::tunnel::qos::classify(msg);
+        }
         compressor
             .compress(msg, compress_algo)
             .await
@@ -1719,6 +1725,7 @@ impl PeerManager {
             &self.encryptor,
             &mut msg,
             self.is_secure_mode_enabled,
+            !self.global_ctx.flags_arc().disable_qos,
         )
         .await?;
 

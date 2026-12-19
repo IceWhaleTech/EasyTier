@@ -244,7 +244,9 @@ pub async fn create_connector_by_url(
             let resolved_addr = resolve_connector_socket_addr(&url, global_ctx, ip_version).await?;
             effective_connector_ip_version = resolved_addr.ip_version;
             let mut connector: Box<dyn TunnelConnector> = match scheme {
-                IpScheme::Tcp => TcpTunnelConnector::new(url).boxed(),
+                IpScheme::Tcp => TcpTunnelConnector::new(url)
+                    .with_qos(!global_ctx.flags_arc().disable_qos)
+                    .boxed(),
                 IpScheme::Udp => UdpTunnelConnector::new(url).boxed(),
                 #[cfg(feature = "quic")]
                 IpScheme::Quic => {
@@ -261,9 +263,9 @@ pub async fn create_connector_by_url(
                     WgTunnelConnector::new(url, wg_config).boxed()
                 }
                 #[cfg(feature = "websocket")]
-                IpScheme::Ws | IpScheme::Wss => {
-                    tunnel::websocket::WsTunnelConnector::new(url).boxed()
-                }
+                IpScheme::Ws | IpScheme::Wss => tunnel::websocket::WsTunnelConnector::new(url)
+                    .with_qos(!global_ctx.flags_arc().disable_qos)
+                    .boxed(),
                 #[cfg(feature = "faketcp")]
                 IpScheme::FakeTcp => tunnel::fake_tcp::FakeTcpTunnelConnector::new(url).boxed(),
             };

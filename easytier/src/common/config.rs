@@ -73,6 +73,9 @@ pub fn gen_default_flags() -> Flags {
         disable_upnp: false,
         disable_relay_data: false,
         enable_udp_broadcast_relay: false,
+        // Keep existing 2.6.4 deployments behaviorally unchanged. QoS is
+        // enabled explicitly with `disable_qos = false`.
+        disable_qos: true,
     }
 }
 

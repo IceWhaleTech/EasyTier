@@ -11,18 +11,25 @@ use super::{
     common::{FramedReader, FramedWriter, TunnelWrapper, wait_for_connect_futures},
 };
 
-const TCP_MTU_BYTES: usize = 2000;
+const TCP_MTU_BYTES: usize = 2000 + super::qos::MAX_CREDIT_PREFIX;
 
 #[derive(Debug)]
 pub struct TcpTunnelListener {
     addr: url::Url,
     listener: Option<TcpListener>,
+    qos_enabled: bool,
 }
 
 impl TcpTunnelListener {
+    pub fn with_qos(mut self, enabled: bool) -> Self {
+        self.qos_enabled = enabled;
+        self
+    }
+
     pub fn new(addr: url::Url) -> Self {
         TcpTunnelListener {
             addr,
+            qos_enabled: true,
             listener: None,
         }
     }
@@ -30,6 +37,7 @@ impl TcpTunnelListener {
     async fn do_accept(&self) -> Result<Box<dyn Tunnel>, std::io::Error> {
         let listener = self.listener.as_ref().unwrap();
         let (stream, _) = listener.accept().await?;
+        super::qos::configure_tcp(&stream, self.qos_enabled);
 
         if let Err(e) = stream.set_nodelay(true) {
             tracing::warn!(?e, "set_nodelay fail in accept");
@@ -99,7 +107,9 @@ impl TunnelListener for TcpTunnelListener {
 fn get_tunnel_with_tcp_stream(
     stream: TcpStream,
     remote_url: url::Url,
+    qos_enabled: bool,
 ) -> Result<Box<dyn Tunnel>, super::TunnelError> {
+    super::qos::configure_tcp(&stream, qos_enabled);
     if let Err(e) = stream.set_nodelay(true) {
         tracing::warn!(?e, "set_nodelay fail in get_tunnel_with_tcp_stream");
     }
@@ -130,12 +140,19 @@ pub struct TcpTunnelConnector {
     bind_addrs: Vec<SocketAddr>,
     ip_version: IpVersion,
     resolved_addr: Option<SocketAddr>,
+    qos_enabled: bool,
 }
 
 impl TcpTunnelConnector {
+    pub fn with_qos(mut self, enabled: bool) -> Self {
+        self.qos_enabled = enabled;
+        self
+    }
+
     pub fn new(addr: url::Url) -> Self {
         TcpTunnelConnector {
             addr,
+            qos_enabled: true,
             bind_addrs: vec![],
             ip_version: IpVersion::Both,
             resolved_addr: None,
@@ -149,7 +166,7 @@ impl TcpTunnelConnector {
         tracing::info!(url = ?self.addr, ?addr, "connect tcp start, bind addrs: {:?}", self.bind_addrs);
         let stream = TcpStream::connect(addr).await?;
         tracing::info!(url = ?self.addr, ?addr, "connect tcp succ");
-        get_tunnel_with_tcp_stream(stream, self.addr.clone())
+        get_tunnel_with_tcp_stream(stream, self.addr.clone(), self.qos_enabled)
     }
 
     async fn connect_with_custom_bind(
@@ -170,7 +187,7 @@ impl TcpTunnelConnector {
         }
 
         let ret = wait_for_connect_futures(futures).await;
-        get_tunnel_with_tcp_stream(ret?, self.addr.clone())
+        get_tunnel_with_tcp_stream(ret?, self.addr.clone(), self.qos_enabled)
     }
 }
 

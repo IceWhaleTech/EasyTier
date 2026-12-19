@@ -15,25 +15,60 @@ use tokio_util::task::AbortOnDropHandle;
 
 use futures::SinkExt;
 
+// Keep the same optional timeout/error semantics for both forwarding paths.
+pub(super) async fn with_send_timeout(
+    forward: impl std::future::Future<Output = Result<(), TunnelError>>,
+    send_timeout: Option<Duration>,
+) -> Result<(), TunnelError> {
+    match send_timeout {
+        Some(duration) => timeout(duration, forward).await?,
+        None => forward.await,
+    }
+}
+
 #[derive(Clone)]
-pub struct MpscTunnelSender(Sender<ZCPacket>);
+pub struct MpscTunnelSender {
+    legacy: Sender<ZCPacket>,
+    fair: Option<std::sync::Arc<super::qos::State>>,
+}
 
 impl MpscTunnelSender {
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        self.0.send(item).await.with_context(|| "send error")?;
+        if let Some(state) = &self.fair {
+            // Preserve Tokio mpsc's cooperative scheduling on this synchronous
+            // enqueue path, so burst producers cannot starve forwarding/credit tasks.
+            tokio::task::consume_budget().await;
+            return state.enqueue(item);
+        }
+        self.legacy.send(item).await.with_context(|| "send error")?;
         Ok(())
     }
 
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        self.0.try_send(item).map_err(|e| match e {
+        if let Some(state) = &self.fair {
+            return state.enqueue(item);
+        }
+        self.legacy.try_send(item).map_err(|e| match e {
             TrySendError::Full(_) => TunnelError::BufferFull,
             TrySendError::Closed(_) => TunnelError::Shutdown,
         })
+    }
+    pub fn negotiate(&self, my: u32, peer: u32, features: &[String], reliable: bool) {
+        if let Some(state) = &self.fair {
+            state.negotiate(my, peer, features, reliable);
+        }
+    }
+    pub fn receive(&self, packet: &mut ZCPacket) -> Result<bool, TunnelError> {
+        match &self.fair {
+            Some(state) => state.receive(packet),
+            None => Ok(false),
+        }
     }
 }
 
 pub struct MpscTunnel<T> {
     tx: Option<Sender<ZCPacket>>,
+    fair: Option<std::sync::Arc<super::qos::State>>,
 
     tunnel: T,
     stream: Option<Pin<Box<dyn ZCPacketStream>>>,
@@ -41,16 +76,46 @@ pub struct MpscTunnel<T> {
     task: AbortOnDropHandle<()>,
 }
 
+impl<T> Drop for MpscTunnel<T> {
+    fn drop(&mut self) {
+        if let Some(state) = &self.fair {
+            state.close();
+        }
+    }
+}
+
 impl<T: Tunnel> MpscTunnel<T> {
     pub fn new(tunnel: T, send_timeout: Option<Duration>) -> Self {
+        Self::new_with_qos(tunnel, send_timeout, true)
+    }
+
+    pub fn new_with_qos(tunnel: T, send_timeout: Option<Duration>, enabled: bool) -> Self {
         let (tx, mut rx) = channel(32);
+        let fair = if enabled
+            && tunnel
+                .info()
+                .is_some_and(|i| matches!(i.tunnel_type.as_str(), "tcp" | "ws" | "wss" | "udp"))
+        {
+            Some(super::qos::State::new())
+        } else {
+            None
+        };
+        let fair_task = fair.clone();
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
-            loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+            if let Some(state) = fair_task {
+                if let Err(e) = state.clone().forward(&mut sink, send_timeout).await {
                     tracing::error!(?e, "forward error");
-                    break;
+                }
+                state.close();
+            } else {
+                loop {
+                    if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await
+                    {
+                        tracing::error!(?e, "forward error");
+                        break;
+                    }
                 }
             }
             rx.close();
@@ -60,6 +125,7 @@ impl<T: Tunnel> MpscTunnel<T> {
 
         Self {
             tx: Some(tx),
+            fair,
             tunnel,
             stream: Some(stream),
             task: AbortOnDropHandle::new(task),
@@ -72,11 +138,11 @@ impl<T: Tunnel> MpscTunnel<T> {
         send_timeout_ms: Option<Duration>,
     ) -> Result<(), TunnelError> {
         let item = rx.recv().await.with_context(|| "recv error")?;
-        if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms).await
-        } else {
-            Self::forward_one_round_no_timeout(rx, sink, item).await
-        }
+        with_send_timeout(
+            Self::forward_one_round_no_timeout(rx, sink, item),
+            send_timeout_ms,
+        )
+        .await
     }
 
     async fn forward_one_round_no_timeout(
@@ -96,38 +162,21 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink.flush().await
     }
 
-    async fn forward_one_round_with_timeout(
-        rx: &mut Receiver<ZCPacket>,
-        sink: &mut Pin<Box<dyn ZCPacketSink>>,
-        initial_item: ZCPacket,
-        timeout_ms: Duration,
-    ) -> Result<(), TunnelError> {
-        match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item).await
-        })
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => {
-                tracing::error!(?e, "forward error");
-                Err(e)
-            }
-            Err(e) => {
-                tracing::error!(?e, "forward timeout");
-                Err(e.into())
-            }
-        }
-    }
-
     pub fn get_stream(&mut self) -> Pin<Box<dyn ZCPacketStream>> {
         self.stream.take().unwrap()
     }
 
     pub fn get_sink(&self) -> MpscTunnelSender {
-        MpscTunnelSender(self.tx.as_ref().unwrap().clone())
+        MpscTunnelSender {
+            legacy: self.tx.as_ref().unwrap().clone(),
+            fair: self.fair.clone(),
+        }
     }
 
     pub fn close(&mut self) {
+        if let Some(state) = &self.fair {
+            state.close();
+        }
         self.tx.take();
         self.task.abort();
     }
@@ -148,6 +197,29 @@ mod tests {
     };
 
     use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn qos_async_sender_cooperates_with_other_tasks() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (legacy, _receiver) = channel(32);
+        let sender = MpscTunnelSender {
+            legacy,
+            fair: Some(super::super::qos::State::new()),
+        };
+        let progress = Arc::new(AtomicUsize::new(0));
+        let observed = progress.clone();
+        let observer = tokio::spawn(async move { observed.load(Ordering::SeqCst) });
+        for i in 0..4096 {
+            let mut packet = ZCPacket::new_with_payload(&[0; 64]);
+            packet.fill_peer_manager_hdr(1, 2, super::super::packet_def::PacketType::Data as u8);
+            sender.send(packet).await.unwrap();
+            progress.store(i + 1, Ordering::SeqCst);
+        }
+        assert!(observer.await.unwrap() < 4096);
+    }
+
     // test slow send lock in framed tunnel
     #[tokio::test]
     async fn mpsc_slow_receiver() {

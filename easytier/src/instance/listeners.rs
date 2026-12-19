@@ -29,7 +29,9 @@ pub fn create_listener_by_url(
 ) -> Result<Box<dyn TunnelListener>, Error> {
     Ok(match l.try_into()? {
         TunnelScheme::Ip(scheme) => match scheme {
-            IpScheme::Tcp => TcpTunnelListener::new(l.clone()).boxed(),
+            IpScheme::Tcp => TcpTunnelListener::new(l.clone())
+                .with_qos(!global_ctx.flags_arc().disable_qos)
+                .boxed(),
             IpScheme::Udp => UdpTunnelListener::new(l.clone()).boxed(),
             #[cfg(feature = "wireguard")]
             IpScheme::Wg => {
@@ -46,9 +48,9 @@ pub fn create_listener_by_url(
                 tunnel::quic::QuicTunnelListener::new(l.clone(), global_ctx.clone()).boxed()
             }
             #[cfg(feature = "websocket")]
-            IpScheme::Ws | IpScheme::Wss => {
-                tunnel::websocket::WsTunnelListener::new(l.clone()).boxed()
-            }
+            IpScheme::Ws | IpScheme::Wss => tunnel::websocket::WsTunnelListener::new(l.clone())
+                .with_qos(!global_ctx.flags_arc().disable_qos)
+                .boxed(),
             #[cfg(feature = "faketcp")]
             IpScheme::FakeTcp => tunnel::fake_tcp::FakeTcpTunnelListener::new(l.clone()).boxed(),
         },
