@@ -249,7 +249,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                         // connections after the per-peer cap is reached. This is
                         // an expected admission decision, rather than a listener
                         // failure, so keep it out of error logs and UI events.
-                        if e.to_string().starts_with("too many direct conns") {
+                        if e.to_string().contains("too many direct conns") {
                             tracing::debug!(
                                 error = %e,
                                 local = ?tunnel_info.local_addr,
