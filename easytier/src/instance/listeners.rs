@@ -245,12 +245,25 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                     };
                     let server_ret = peer_manager.handle_tunnel(ret).await;
                     if let Err(e) = &server_ret {
-                        global_ctx.issue_event(GlobalCtxEvent::ConnectionError(
-                            tunnel_info.local_addr.unwrap_or_default().to_string(),
-                            tunnel_info.remote_addr.unwrap_or_default().to_string(),
-                            e.to_string(),
-                        ));
-                        tracing::error!(error = ?e, "handle conn error");
+                        // A public relay intentionally rejects additional direct
+                        // connections after the per-peer cap is reached. This is
+                        // an expected admission decision, rather than a listener
+                        // failure, so keep it out of error logs and UI events.
+                        if e.to_string().starts_with("too many direct conns") {
+                            tracing::debug!(
+                                error = %e,
+                                local = ?tunnel_info.local_addr,
+                                remote = ?tunnel_info.remote_addr,
+                                "direct connection rejected at per-peer limit"
+                            );
+                        } else {
+                            global_ctx.issue_event(GlobalCtxEvent::ConnectionError(
+                                tunnel_info.local_addr.unwrap_or_default().to_string(),
+                                tunnel_info.remote_addr.unwrap_or_default().to_string(),
+                                e.to_string(),
+                            ));
+                            tracing::error!(error = ?e, "handle conn error");
+                        }
                     }
                 });
             }
