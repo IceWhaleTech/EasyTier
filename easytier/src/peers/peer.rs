@@ -258,7 +258,11 @@ impl Peer {
     pub fn get_directly_connections(&self) -> DashSet<uuid::Uuid> {
         self.conns
             .iter()
-            .filter(|entry| !(entry.value()).is_hole_punched())
+            // A connection can remain in the map briefly after it has closed,
+            // while the asynchronous close-event listener is removing it.
+            // Do not let that stale entry consume the foreign-network direct
+            // connection quota.
+            .filter(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
             .map(|entry| (entry.value()).get_conn_id())
             .collect()
     }
