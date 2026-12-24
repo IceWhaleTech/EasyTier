@@ -628,13 +628,14 @@ impl TunnelListener for UdpTunnelListener {
         if self.socket.is_none() {
             let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
             let tunnel_url: TunnelUrl = self.addr.clone().into();
-            self.socket = Some(Arc::new(
-                bind()
-                    .addr(addr)
-                    .only_v6(true)
-                    .maybe_dev(tunnel_url.bind_dev())
-                    .call()?,
-            ));
+            let socket = bind::<UdpSocket>()
+                .addr(addr)
+                .only_v6(true)
+                .maybe_dev(tunnel_url.bind_dev())
+                .call()?;
+            #[cfg(target_os = "linux")]
+            super::common::tune_udp_listener(&socket);
+            self.socket = Some(Arc::new(socket));
         }
         self.data.socket = self.socket.clone();
 
@@ -983,6 +984,21 @@ mod tests {
             },
         },
     };
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listener_preserves_external_receive_buffer() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock = socket2::SockRef::from(socket.as_ref());
+        sock.set_recv_buffer_size(32 * 1024).unwrap();
+        let original = sock.recv_buffer_size().unwrap();
+        let mut listener = UdpTunnelListener::new_with_socket(
+            "udp://127.0.0.1:0".parse().unwrap(),
+            socket.clone(),
+        );
+        listener.listen().await.unwrap();
+        assert_eq!(sock.recv_buffer_size().unwrap(), original);
+    }
 
     #[tokio::test]
     async fn udp_pingpong() {

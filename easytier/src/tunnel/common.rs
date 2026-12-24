@@ -389,7 +389,7 @@ pub(super) struct PendingHandshakes {
 
 #[cfg(any(feature = "quic", feature = "websocket"))]
 impl PendingHandshakes {
-    pub(super) const LIMIT: usize = 512;
+    pub(super) const LIMIT: usize = 1024;
 
     pub(super) fn len(&self) -> usize {
         self.tasks.len()
@@ -464,6 +464,19 @@ impl Bindable for UdpSocket {
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
         Ok(UdpSocket::from_std(socket.into())?)
+    }
+}
+
+/// Shared listeners need room for bursts from many peers. Linux normally
+/// doubles the requested size for packet metadata, subject to rmem_max.
+#[cfg(target_os = "linux")]
+pub(super) fn tune_udp_listener(socket: &UdpSocket) {
+    const REQUEST: usize = 4 * 1024 * 1024;
+    let sock = socket2::SockRef::from(socket);
+    if sock.recv_buffer_size().is_ok_and(|size| size < REQUEST)
+        && let Err(err) = sock.set_recv_buffer_size(REQUEST)
+    {
+        tracing::warn!(?err, "failed to increase listener receive buffer");
     }
 }
 

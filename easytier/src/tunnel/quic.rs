@@ -240,15 +240,7 @@ impl QuicEndpointManager {
             .call()?;
         #[cfg(target_os = "linux")]
         if server.is_some() {
-            // All inbound connections share one socket. Leave room for a burst of
-            // Initial packets and their kernel bookkeeping without changing sysctls.
-            const RECV_BUFFER_SIZE: usize = 2 * 1024 * 1024;
-            let sock = socket2::SockRef::from(&socket);
-            if sock.recv_buffer_size().is_ok_and(|n| n < RECV_BUFFER_SIZE)
-                && let Err(err) = sock.set_recv_buffer_size(RECV_BUFFER_SIZE)
-            {
-                tracing::warn!(?err, "failed to increase QUIC listener receive buffer");
-            }
+            super::common::tune_udp_listener(&socket);
         }
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
             "no async runtime found".to_owned(),
@@ -348,9 +340,10 @@ impl QuicEndpointManager {
     fn server(global_ctx: &ArcGlobalCtx, addr: SocketAddr) -> Result<Endpoint, TunnelError> {
         let mgr = Self::load(global_ctx);
 
-        // Bound Quinn's queue while all tunnel handshake slots are occupied.
+        // Quinn can receive a burst before accept() runs. Queue two batches
+        // without increasing the number of active handshake tasks.
         let mut config = server_config();
-        config.max_incoming(PendingHandshakes::LIMIT);
+        config.max_incoming(2 * PendingHandshakes::LIMIT);
         let (pool, endpoint) = mgr.create(Some(config), |mgr| {
             let dual_stack = addr.ip() == Ipv6Addr::UNSPECIFIED && mgr.both.is_enabled();
             let pool = if addr.is_ipv4() {
