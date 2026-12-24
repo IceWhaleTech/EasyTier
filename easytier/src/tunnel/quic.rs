@@ -4,17 +4,16 @@
 
 use super::{FromUrl, IpVersion, Tunnel, TunnelConnector, TunnelError, TunnelListener};
 use crate::common::global_ctx::ArcGlobalCtx;
-use crate::tunnel::common::bind;
 use crate::tunnel::{
     TunnelInfo,
-    common::{FramedReader, FramedWriter, TunnelWrapper},
+    common::{FramedReader, FramedWriter, PendingHandshakes, TunnelWrapper, bind},
 };
 use anyhow::Context;
 use derivative::Derivative;
 use derive_more::{Deref, DerefMut};
 use parking_lot::RwLock;
 use quinn::{
-    ClientConfig, ConnectError, Connection, Endpoint, EndpointConfig, ServerConfig,
+    ClientConfig, ConnectError, Connection, Endpoint, EndpointConfig, Incoming, ServerConfig,
     TransportConfig, congestion::BbrConfig, default_runtime,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -230,17 +229,33 @@ pub struct QuicEndpointManager {
 static QUIC_ENDPOINT_MANAGER: OnceLock<QuicEndpointManager> = OnceLock::new();
 
 impl QuicEndpointManager {
-    fn try_create(addr: SocketAddr, dual_stack: bool) -> Result<Endpoint, TunnelError> {
+    fn try_create(
+        addr: SocketAddr,
+        dual_stack: bool,
+        server: Option<ServerConfig>,
+    ) -> Result<Endpoint, TunnelError> {
         let socket = bind::<UdpSocket>()
             .addr(addr)
             .only_v6(addr.is_ipv6() && !dual_stack)
             .call()?;
+        #[cfg(target_os = "linux")]
+        if server.is_some() {
+            // All inbound connections share one socket. Leave room for a burst of
+            // Initial packets and their kernel bookkeeping without changing sysctls.
+            const RECV_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+            let sock = socket2::SockRef::from(&socket);
+            if sock.recv_buffer_size().is_ok_and(|n| n < RECV_BUFFER_SIZE)
+                && let Err(err) = sock.set_recv_buffer_size(RECV_BUFFER_SIZE)
+            {
+                tracing::warn!(?err, "failed to increase QUIC listener receive buffer");
+            }
+        }
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
             "no async runtime found".to_owned(),
         ))?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
-            None,
+            server,
             runtime.wrap_udp_socket(socket.into_std()?)?,
             runtime,
         )?;
@@ -250,6 +265,7 @@ impl QuicEndpointManager {
 
     fn create<F>(
         &self,
+        server: Option<ServerConfig>,
         mut selector: F,
     ) -> Result<(&RwPool<Endpoint>, Option<Endpoint>), TunnelError>
     where
@@ -261,7 +277,7 @@ impl QuicEndpointManager {
                 return Ok((pool, None));
             };
 
-            let endpoint = Self::try_create(addr, dual_stack);
+            let endpoint = Self::try_create(addr, dual_stack, server.clone());
             if let Err(error) = endpoint.as_ref()
                 && dual_stack
             {
@@ -332,7 +348,10 @@ impl QuicEndpointManager {
     fn server(global_ctx: &ArcGlobalCtx, addr: SocketAddr) -> Result<Endpoint, TunnelError> {
         let mgr = Self::load(global_ctx);
 
-        let (pool, endpoint) = mgr.create(|mgr| {
+        // Bound Quinn's queue while all tunnel handshake slots are occupied.
+        let mut config = server_config();
+        config.max_incoming(PendingHandshakes::LIMIT);
+        let (pool, endpoint) = mgr.create(Some(config), |mgr| {
             let dual_stack = addr.ip() == Ipv6Addr::UNSPECIFIED && mgr.both.is_enabled();
             let pool = if addr.is_ipv4() {
                 &mgr.ipv4
@@ -345,14 +364,13 @@ impl QuicEndpointManager {
         })?;
 
         let endpoint = endpoint.expect("server endpoint creation should not return None");
-        endpoint.set_server_config(Some(server_config()));
         pool.push(endpoint.clone());
 
         Ok(endpoint)
     }
 
     fn client_endpoint(&self, ip_version: IpVersion) -> Result<Endpoint, TunnelError> {
-        let (pool, endpoint) = self.create(|mgr| {
+        let (pool, endpoint) = self.create(None, |mgr| {
             let dual_stack = mgr.both.is_enabled();
             let (pool, addr) = match ip_version {
                 IpVersion::V4 if !dual_stack => (&mgr.ipv4, (Ipv4Addr::UNSPECIFIED, 0).into()),
@@ -468,6 +486,7 @@ pub struct QuicTunnelListener {
     addr: url::Url,
     global_ctx: ArcGlobalCtx,
     endpoint: Option<Endpoint>,
+    handshakes: PendingHandshakes,
 }
 
 impl QuicTunnelListener {
@@ -476,33 +495,26 @@ impl QuicTunnelListener {
             addr,
             global_ctx,
             endpoint: None,
+            handshakes: PendingHandshakes::default(),
         }
     }
 
-    async fn do_accept(&self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
-        // accept a single connection
-        let conn = self
-            .endpoint
-            .as_ref()
-            .unwrap()
-            .accept()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("accept failed, no incoming"))?;
-        let conn = conn.await.with_context(|| "accept connection failed")?;
+    async fn try_accept(
+        local_addr: url::Url,
+        incoming: Incoming,
+    ) -> Result<Box<dyn Tunnel>, TunnelError> {
+        let conn = incoming.await.context("accept connection failed")?;
         let remote_addr = conn.remote_address();
-        let (w, r) = conn.accept_bi().await.with_context(|| "accept_bi failed")?;
+        let (w, r) = conn.accept_bi().await.context("accept_bi failed")?;
 
+        let remote_addr: crate::proto::common::Url =
+            super::build_url_from_socket_addr(&remote_addr.to_string(), "quic").into();
         let arc_conn = Arc::new(ConnWrapper { conn });
-
         let info = TunnelInfo {
             tunnel_type: "quic".to_owned(),
-            local_addr: Some(self.local_url().into()),
-            remote_addr: Some(
-                super::build_url_from_socket_addr(&remote_addr.to_string(), "quic").into(),
-            ),
-            resolved_remote_addr: Some(
-                super::build_url_from_socket_addr(&remote_addr.to_string(), "quic").into(),
-            ),
+            local_addr: Some(local_addr.into()),
+            remote_addr: Some(remote_addr.clone()),
+            resolved_remote_addr: Some(remote_addr),
         };
 
         Ok(Box::new(TunnelWrapper::new(
@@ -511,23 +523,25 @@ impl QuicTunnelListener {
             Some(info),
         )))
     }
+
+    fn unregister_endpoint(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            QuicEndpointManager::load(&self.global_ctx).remove_endpoint(&endpoint);
+        }
+    }
 }
 
 impl Drop for QuicTunnelListener {
     fn drop(&mut self) {
-        let Some(endpoint) = &self.endpoint else {
-            return;
-        };
-        let Ok(local_addr) = endpoint.local_addr() else {
-            return;
-        };
-        QuicEndpointManager::load(&self.global_ctx).remove_endpoint_by_local_addr(local_addr);
+        self.unregister_endpoint();
     }
 }
 
 #[async_trait::async_trait]
 impl TunnelListener for QuicTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
+        self.handshakes = PendingHandshakes::default();
+        self.unregister_endpoint();
         let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
         let endpoint = QuicEndpointManager::server(&self.global_ctx, addr)?;
         self.addr
@@ -538,16 +552,15 @@ impl TunnelListener for QuicTunnelListener {
         Ok(())
     }
 
-    async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
-        loop {
-            match self.do_accept().await {
-                Ok(ret) => return Ok(ret),
-                Err(e) => {
-                    tracing::warn!(?e, "accept fail");
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-        }
+    async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+        let endpoint = self.endpoint.as_ref().ok_or(TunnelError::Shutdown)?;
+        self.handshakes
+            .accept(
+                &self.addr,
+                || async { endpoint.accept().await.ok_or(TunnelError::Shutdown) },
+                Self::try_accept,
+            )
+            .await
     }
 
     fn local_url(&self) -> url::Url {
@@ -628,7 +641,9 @@ mod tests {
     use crate::tunnel::{
         TunnelConnector,
         common::tests::{_tunnel_bench, _tunnel_pingpong},
+        packet_def::ZCPacket,
     };
+    use futures::{SinkExt, StreamExt};
     use std::sync::LazyLock;
     use tokio::runtime::{Builder, Runtime};
 
@@ -646,7 +661,7 @@ mod tests {
     fn stopped_client_endpoint() -> (Endpoint, SocketAddr) {
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let endpoint = rt.block_on(async {
-            QuicEndpointManager::try_create((Ipv4Addr::UNSPECIFIED, 0).into(), false).unwrap()
+            QuicEndpointManager::try_create((Ipv4Addr::UNSPECIFIED, 0).into(), false, None).unwrap()
         });
         let local_addr = endpoint.local_addr().unwrap();
         drop(rt);
@@ -666,6 +681,84 @@ mod tests {
         let connector =
             QuicTunnelConnector::new("quic://127.0.0.1:21011".parse().unwrap(), global_ctx());
         _tunnel_pingpong(listener, connector).await
+    }
+
+    async fn local_listener() -> QuicTunnelListener {
+        let mut listener =
+            QuicTunnelListener::new("quic://127.0.0.1:0".parse().unwrap(), global_ctx());
+        listener.listen().await.unwrap();
+        listener
+    }
+
+    #[test]
+    fn stalled_first_stream_does_not_block_other_tunnels() {
+        RUNTIME.block_on(async {
+            let mut listener = local_listener().await;
+            let mut connector = QuicTunnelConnector::new(listener.local_url(), global_ctx());
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let clients = async {
+                    // Quinn only exposes a new stream to the server after the first write.
+                    let slow = connector.connect().await.unwrap();
+                    let fast = connector.connect().await.unwrap();
+                    let (rx, mut tx) = fast.split();
+                    tx.send(ZCPacket::new_with_payload(b"fast")).await.unwrap();
+                    (slow, rx, tx)
+                };
+                let (first, (slow, _rx, _tx)) = tokio::join!(listener.accept(), clients);
+                let (mut first_rx, _first_tx) = first.unwrap().split();
+                assert_eq!(first_rx.next().await.unwrap().unwrap().payload(), b"fast");
+
+                // Returning one tunnel must preserve the other in-flight handshake.
+                let (_slow_rx, mut slow_tx) = slow.split();
+                slow_tx
+                    .send(ZCPacket::new_with_payload(b"slow"))
+                    .await
+                    .unwrap();
+                let (mut second_rx, _second_tx) = listener.accept().await.unwrap().split();
+                assert_eq!(second_rx.next().await.unwrap().unwrap().payload(), b"slow");
+            })
+            .await
+            .expect("a peer waiting to send its first stream blocked another tunnel");
+        });
+    }
+
+    #[test]
+    fn idle_connection_without_a_stream_times_out() {
+        RUNTIME.block_on(async {
+            let mut listener = local_listener().await;
+            let addr = listener.endpoint.as_ref().unwrap().local_addr().unwrap();
+            let client =
+                QuicEndpointManager::try_create("127.0.0.1:0".parse().unwrap(), false, None)
+                    .unwrap();
+            let idle = async {
+                let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+                conn.closed().await
+            };
+            tokio::select! {
+                result = listener.accept() => panic!("unexpected accept result: {result:?}"),
+                reason = tokio::time::timeout(Duration::from_secs(5), idle) => {
+                    let reason = reason.expect("idle peer kept its handshake slot indefinitely");
+                    assert!(matches!(reason, quinn::ConnectionError::ApplicationClosed(_)));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn closed_endpoint_ends_accept() {
+        RUNTIME.block_on(async {
+            let mut listener = local_listener().await;
+            listener
+                .endpoint
+                .as_ref()
+                .unwrap()
+                .close(0u32.into(), b"done");
+            let result = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .expect("accept kept retrying on a closed endpoint");
+            assert!(matches!(result, Err(TunnelError::Shutdown)));
+        });
     }
 
     #[test]

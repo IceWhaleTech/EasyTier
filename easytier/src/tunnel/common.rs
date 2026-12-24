@@ -380,6 +380,51 @@ where
     Err(last_err.unwrap_or(TunnelError::Shutdown))
 }
 
+/// Each listener owns its pending handshakes across calls to `accept`.
+#[cfg(any(feature = "quic", feature = "websocket"))]
+#[derive(Default)]
+pub(super) struct PendingHandshakes {
+    tasks: tokio::task::JoinSet<Result<Box<dyn Tunnel>, TunnelError>>,
+}
+
+#[cfg(any(feature = "quic", feature = "websocket"))]
+impl PendingHandshakes {
+    pub(super) const LIMIT: usize = 512;
+
+    pub(super) fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub(super) async fn accept<T, A, H>(
+        &mut self,
+        addr: &url::Url,
+        accept: impl Fn() -> A,
+        handshake: impl Fn(url::Url, T) -> H,
+    ) -> Result<Box<dyn Tunnel>, TunnelError>
+    where
+        A: Future<Output = Result<T, TunnelError>>,
+        H: Future<Output = Result<Box<dyn Tunnel>, TunnelError>> + Send + 'static,
+    {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+        loop {
+            tokio::select! {
+                // Deliver ready tunnels first. They count towards the limit until collected.
+                biased;
+                Some(result) = self.tasks.join_next() => match result {
+                    Ok(Ok(tunnel)) => return Ok(tunnel),
+                    Ok(Err(err)) => tracing::debug!(%addr, ?err, "tunnel handshake failed"),
+                    Err(err) => tracing::warn!(%addr, ?err, "tunnel handshake task failed"),
+                },
+                incoming = accept(), if self.len() < Self::LIMIT => {
+                    let future = handshake(addr.clone(), incoming?);
+                    self.tasks.spawn(async move { tokio::time::timeout(TIMEOUT, future).await? });
+                }
+            }
+        }
+    }
+}
+
 // region bind
 
 pub trait Bindable: Sized {

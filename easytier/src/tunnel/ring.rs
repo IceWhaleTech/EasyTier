@@ -128,6 +128,14 @@ impl RingSink {
     pub fn force_send(&mut self, item: RingItem) -> Result<(), RingItem> {
         self.ring_prod_impl.try_push(item)
     }
+
+    /// Use every slot, as SinkExt::send does, but never wait for a free slot.
+    pub(super) fn try_send_full_capacity(&mut self, item: RingItem) -> Result<(), SinkError> {
+        if self.ring_prod_impl.is_closed() {
+            return Err(TunnelError::Shutdown);
+        }
+        self.force_send(item).map_err(|_| TunnelError::BufferFull)
+    }
 }
 
 impl Sink<SinkItem> for RingSink {
@@ -343,6 +351,21 @@ mod tests {
     use crate::tunnel::common::tests::{_tunnel_bench, _tunnel_pingpong};
 
     use super::*;
+
+    #[test]
+    fn nonblocking_send_distinguishes_full_and_closed() {
+        let ring = Arc::new(RingTunnel::new(8));
+        let receiver = RingStream::new(ring.clone());
+        let mut sender = RingSink::new(ring);
+        let mut send = || sender.try_send_full_capacity(SinkItem::new_with_payload(b"data"));
+
+        for _ in 0..8 {
+            send().unwrap();
+        }
+        assert!(matches!(send(), Err(TunnelError::BufferFull)));
+        drop(receiver);
+        assert!(matches!(send(), Err(TunnelError::Shutdown)));
+    }
 
     #[tokio::test]
     async fn ring_pingpong() {

@@ -1,10 +1,9 @@
 use super::{
     FromUrl, IpVersion, Tunnel, TunnelConnector, TunnelError, TunnelListener,
-    common::{TunnelWrapper, wait_for_connect_futures},
+    common::{PendingHandshakes, TunnelWrapper, bind, wait_for_connect_futures},
     insecure_tls::{get_insecure_tls_cert, init_crypto_provider},
     packet_def::{ZCPacket, ZCPacketType},
 };
-use crate::tunnel::common::bind;
 use crate::{proto::common::TunnelInfo, tunnel::insecure_tls::get_insecure_tls_client_config};
 use anyhow::Context;
 use bytes::BytesMut;
@@ -14,13 +13,8 @@ use pnet::ipnetwork::IpNetwork;
 use std::{
     net::SocketAddr,
     sync::{Arc, LazyLock},
-    time::Duration,
 };
-use tokio::{
-    net::{TcpListener, TcpSocket, TcpStream},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
 use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, ServerBuilder};
@@ -83,7 +77,7 @@ pub struct WsTunnelListener {
     listener: Option<TcpListener>,
     qos_enabled: bool,
     tls_acceptor: Option<TlsAcceptor>,
-    handshakes: JoinSet<Result<Box<dyn Tunnel>, TunnelError>>,
+    handshakes: PendingHandshakes,
 }
 
 impl std::fmt::Debug for WsTunnelListener {
@@ -96,8 +90,6 @@ impl std::fmt::Debug for WsTunnelListener {
 }
 
 impl WsTunnelListener {
-    const MAX_PENDING_HANDSHAKES: usize = 512;
-
     pub fn with_qos(mut self, enabled: bool) -> Self {
         self.qos_enabled = enabled;
         self
@@ -109,7 +101,7 @@ impl WsTunnelListener {
             qos_enabled: true,
             listener: None,
             tls_acceptor: None,
-            handshakes: JoinSet::new(),
+            handshakes: PendingHandshakes::default(),
         }
     }
 
@@ -193,7 +185,7 @@ impl WsTunnelListener {
 #[async_trait::async_trait]
 impl TunnelListener for WsTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
-        self.handshakes = JoinSet::new();
+        self.handshakes = PendingHandshakes::default();
         self.listener = None;
         self.tls_acceptor = if is_wss(&self.addr)? {
             Some(Self::build_tls_acceptor()?)
@@ -212,34 +204,17 @@ impl TunnelListener for WsTunnelListener {
         Ok(())
     }
 
-    async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
-        loop {
-            let listener = self.listener.as_ref().unwrap();
-            tokio::select! {
-                biased;
-                result = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
-                    match result {
-                        Some(Ok(Ok(tunnel))) => return Ok(tunnel),
-                        e => tracing::warn!(?e, addr = %self.addr, "Failed to accept ws/wss tunnel"),
-                    }
-                }
-                accepted = listener.accept(), if self.handshakes.len() < Self::MAX_PENDING_HANDSHAKES => {
-                    // Bound both in-flight handshakes and completed tunnels
-                    // waiting for delivery. Dropping the listener aborts them.
-                    let (stream, _) = accepted?;
-                    let addr = self.addr.clone();
-                    let tls_acceptor = self.tls_acceptor.clone();
-                    let qos_enabled = self.qos_enabled;
-                    self.handshakes.spawn(async move {
-                        timeout(
-                            Duration::from_secs(3),
-                            Self::try_accept(addr, stream, tls_acceptor, qos_enabled),
-                        )
-                        .await?
-                    });
-                }
-            }
-        }
+    async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+        let listener = self.listener.as_ref().ok_or(TunnelError::Shutdown)?;
+        self.handshakes
+            .accept(
+                &self.addr,
+                || async { Ok(listener.accept().await?.0) },
+                |addr, stream| {
+                    Self::try_accept(addr, stream, self.tls_acceptor.clone(), self.qos_enabled)
+                },
+            )
+            .await
     }
 
     fn local_url(&self) -> url::Url {
@@ -399,7 +374,11 @@ impl TunnelConnector for WsTunnelConnector {
 pub mod tests {
     use super::*;
     use crate::tunnel::common::tests::_tunnel_pingpong;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
 
     #[rstest::rstest]
     #[tokio::test]

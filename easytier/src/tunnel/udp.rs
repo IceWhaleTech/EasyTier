@@ -1,11 +1,12 @@
 use std::{
     fmt::Debug,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
 };
 
 use anyhow::Context;
 use async_trait::async_trait;
+use atomic_shim::AtomicU64;
 use bytes::BytesMut;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
@@ -369,10 +370,7 @@ impl UdpConnection {
         }
     }
 
-    pub async fn handle_packet_from_remote(
-        &mut self,
-        zc_packet: ZCPacket,
-    ) -> Result<(), TunnelError> {
+    fn validate_data(&self, zc_packet: &ZCPacket) -> Result<(), TunnelError> {
         let header = zc_packet.udp_tunnel_header().unwrap();
         let conn_id = header.conn_id.get();
 
@@ -384,9 +382,17 @@ impl UdpConnection {
             return Err(TunnelError::ConnIdNotMatch(self.conn_id, conn_id));
         }
 
-        self.ring_sender.send(zc_packet).await?;
-
         Ok(())
+    }
+
+    fn try_handle_packet_from_remote(&mut self, packet: ZCPacket) -> Result<(), TunnelError> {
+        self.validate_data(&packet)?;
+        self.ring_sender.try_send_full_capacity(packet)
+    }
+
+    async fn handle_packet_from_remote(&mut self, packet: ZCPacket) -> Result<(), TunnelError> {
+        self.validate_data(&packet)?;
+        self.ring_sender.send(packet).await
     }
 }
 
@@ -395,6 +401,7 @@ struct UdpTunnelListenerData {
     local_url: url::Url,
     socket: Option<Arc<UdpSocket>>,
     sock_map: Arc<DashMap<SocketAddr, UdpConnection>>,
+    rx_queue_drops: Arc<AtomicU64>,
     conn_send: Sender<Box<dyn Tunnel>>,
     close_event_sender: UdpCloseEventSender,
 }
@@ -409,6 +416,7 @@ impl UdpTunnelListenerData {
             local_url,
             socket: None,
             sock_map: Arc::new(DashMap::new()),
+            rx_queue_drops: Arc::new(AtomicU64::new(0)),
             conn_send,
             close_event_sender,
         }
@@ -476,7 +484,7 @@ impl UdpTunnelListenerData {
         }
     }
 
-    async fn do_forward_one_packet_to_conn(&self, zc_packet: ZCPacket, addr: SocketAddr) {
+    fn do_forward_one_packet_to_conn(&self, zc_packet: ZCPacket, addr: SocketAddr) {
         let header = zc_packet.udp_tunnel_header().unwrap();
         if header.msg_type == UdpPacketType::Syn as u8 {
             tokio::spawn(Self::handle_new_connect(self.clone(), addr, zc_packet));
@@ -536,8 +544,23 @@ impl UdpTunnelListenerData {
                 tracing::trace!(?header, "udp forward packet error, connection not found");
                 return;
             };
-            if let Err(e) = conn.handle_packet_from_remote(zc_packet).await {
-                tracing::trace!(?e, "udp forward packet error");
+            // Never wait on one peer's queue in the shared socket receive loop.
+            let result = conn.try_handle_packet_from_remote(zc_packet);
+            drop(conn);
+            match result {
+                Ok(()) => {}
+                Err(TunnelError::BufferFull) => {
+                    let drops = self.rx_queue_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                    if drops.is_power_of_two() {
+                        tracing::warn!(
+                            local = %self.local_url,
+                            remote = %addr,
+                            rx_queue_drops = drops,
+                            "UDP peer receive queue full"
+                        );
+                    }
+                }
+                Err(e) => tracing::trace!(?e, "udp forward packet error"),
             }
         } else {
             tracing::trace!(?header, "udp forward packet ignore hole punch packet");
@@ -549,7 +572,7 @@ impl UdpTunnelListenerData {
         let mut buf = BytesMut::new();
         loop {
             match udp_recv_from_socket_forward_task(&socket, &mut buf, true).await {
-                Ok((zc_packet, addr)) => self.do_forward_one_packet_to_conn(zc_packet, addr).await,
+                Ok((zc_packet, addr)) => self.do_forward_one_packet_to_conn(zc_packet, addr),
                 Err(e) => {
                     tracing::error!(?e, "udp recv packet error");
                     break;
@@ -592,6 +615,11 @@ impl UdpTunnelListener {
     pub fn get_socket(&self) -> Option<Arc<UdpSocket>> {
         self.socket.clone()
     }
+
+    /// Valid datagrams dropped because a peer's receive queue was full on this listener.
+    pub fn rx_queue_drops(&self) -> u64 {
+        self.data.rx_queue_drops.load(Ordering::Relaxed)
+    }
 }
 
 #[async_trait]
@@ -613,6 +641,7 @@ impl TunnelListener for UdpTunnelListener {
         self.addr
             .set_port(Some(self.socket.as_ref().unwrap().local_addr()?.port()))
             .unwrap();
+        self.data.local_url.clone_from(&self.addr);
 
         self.forward_tasks
             .lock()
@@ -1004,6 +1033,62 @@ mod tests {
             socket.send(&buf).await.unwrap();
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn full_peer_queue_does_not_block_udp_listener() {
+        let mut listener = UdpTunnelListener::new("udp://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let addr = listener.get_socket().unwrap().local_addr().unwrap();
+        let slow = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        slow.connect(addr).await.unwrap();
+        fast.connect(addr).await.unwrap();
+        let data = |id, seq| {
+            new_udp_packet(
+                |header| {
+                    header.msg_type = UdpPacketType::Data as u8;
+                    header.conn_id.set(id);
+                    header.len.set(1);
+                },
+                Some(&[seq]),
+            )
+            .into_bytes()
+        };
+
+        timeout(Duration::from_secs(2), async {
+            slow.send(&new_syn_packet(1, 0).into_bytes()).await.unwrap();
+            let slow_tunnel = listener.accept().await.unwrap();
+            assert_eq!(
+                slow_tunnel.info().unwrap().local_addr.unwrap().url,
+                listener.local_url().as_str()
+            );
+            let (mut slow_rx, _slow_tx) = slow_tunnel.split();
+            // Leave the first peer unread and send one datagram beyond its capacity.
+            for seq in 0..=128 {
+                slow.send(&data(1, seq)).await.unwrap();
+                if seq % 16 == 15 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            slow.send(&data(9, 0)).await.unwrap();
+
+            fast.send(&new_syn_packet(2, 0).into_bytes()).await.unwrap();
+            let (mut fast_rx, _fast_tx) = listener.accept().await.unwrap().split();
+            fast.send(&data(2, 42)).await.unwrap();
+            assert_eq!(fast_rx.next().await.unwrap().unwrap().udp_payload(), &[42]);
+            // The packet with a mismatched connection ID must not count as overflow.
+            assert_eq!(listener.rx_queue_drops(), 1);
+
+            for seq in 0..128 {
+                assert_eq!(slow_rx.next().await.unwrap().unwrap().udp_payload(), &[seq]);
+            }
+            slow.send(&data(1, 200)).await.unwrap();
+            assert_eq!(slow_rx.next().await.unwrap().unwrap().udp_payload(), &[200]);
+            assert_eq!(listener.rx_queue_drops(), 1);
+        })
+        .await
+        .expect("one full UDP queue stalled the shared listener");
     }
 
     #[tokio::test]
