@@ -151,6 +151,14 @@ where
             schemes = schemes.support(scheme, kind);
         }
     }
+    if server_protocol.is_some_and(|protocol| protocol.supports_scheme("quic"))
+        && external_factory.is_some_and(|factory| factory.supports_scheme("quic"))
+    {
+        // Prefer a native shared QUIC Endpoint listener over per-peer UDP session
+        // endpoints so public relays can serve tens of thousands of QUIC peers on
+        // one endpoint without per-peer endpoint churn or session caps.
+        schemes = schemes.support("quic", ListenerKind::External);
+    }
     if server_protocol.is_some_and(|protocol| protocol.supports_scheme("faketcp"))
         && external_factory.is_some_and(|factory| factory.supports_scheme("faketcp"))
     {

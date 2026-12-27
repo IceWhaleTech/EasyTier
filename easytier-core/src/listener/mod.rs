@@ -3,7 +3,7 @@ use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use tokio::{
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -388,12 +388,21 @@ async fn run_listener<Accepted, H>(
         };
         let mut listener = registered_listener.listener;
         let registration = registered_listener.registration;
+        // Bound concurrent in-flight accepted handlers per listener so an
+        // overloaded accept path applies backpressure to the kernel listen
+        // backlog rather than pulling unbounded sockets into CLOSE-WAIT.
+        const MAX_IN_FLIGHT_ACCEPTED_PER_LISTENER: usize = 4096;
+        let in_flight_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_ACCEPTED_PER_LISTENER));
 
         loop {
+            let Ok(permit) = in_flight_slots.clone().acquire_owned().await else {
+                break;
+            };
             let listener_url = listener.local_url();
             let accepted = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
+                    drop(permit);
                     events.emit(CoreEvent::ListenerAcceptFailed {
                         url: listener_url.clone(),
                         error: format!("{error:?}"),
@@ -409,6 +418,7 @@ async fn run_listener<Accepted, H>(
             let handler = handler.clone();
             let events = events.clone();
             accepted_tasks.spawn(async move {
+                let _permit = permit;
                 if let Err(error) = handler.handle_accepted_socket(accepted).await {
                     events.emit(CoreEvent::ListenerAcceptedSocketHandleFailed {
                         url: listener_url,
@@ -428,6 +438,7 @@ async fn run_accepted_task_runner(
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     cancel: CancellationToken,
 ) {
+    const MAX_SPAWN_BATCH: usize = 64;
     // Preserve the reaping deadline when new accepts win the select.
     let mut reap_interval = crate::foundation::time::interval(Duration::from_secs(1));
     loop {
@@ -435,8 +446,24 @@ async fn run_accepted_task_runner(
             _ = cancel.cancelled() => break,
             maybe_task = accepted_task_rx.recv() => {
                 match maybe_task {
-                    Some(task) => {
-                        handler_tasks.lock().await.spawn(task);
+                    Some(first_task) => {
+                        let mut handler_tasks = handler_tasks.lock().await;
+                        handler_tasks.spawn(first_task);
+                        for _ in 1..MAX_SPAWN_BATCH {
+                            match accepted_task_rx.try_recv() {
+                                Ok(task) => {
+                                    handler_tasks.spawn(task);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // Opportunistically reap finished tasks so heavy accept
+                        // bursts do not accumulate completed handles between ticks.
+                        while let Some(task) = handler_tasks.try_join_next() {
+                            if let Err(error) = task {
+                                tracing::error!(?error, "accepted socket handler task failed");
+                            }
+                        }
                     }
                     None => break,
                 }

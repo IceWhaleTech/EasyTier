@@ -226,7 +226,7 @@ mod tests {
         );
         assert_eq!(
             server_external.max_pending_tcp_upgrades("ws"),
-            cfg!(feature = "websocket").then_some(std::num::NonZeroUsize::MIN)
+            cfg!(feature = "websocket").then_some(std::num::NonZeroUsize::new(1024).unwrap())
         );
         assert_eq!(
             server_external.supports_scheme("wg"),

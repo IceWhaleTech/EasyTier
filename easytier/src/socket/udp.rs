@@ -168,12 +168,20 @@ impl RuntimeUdpSocketFactory {
 /// normally doubles the requested size for packet metadata, subject to rmem_max.
 #[cfg(target_os = "linux")]
 fn tune_udp_listener_recv_buffer(socket: &UdpSocket) {
-    const REQUEST: usize = 4 * 1024 * 1024;
+    const REQUEST: usize = 16 * 1024 * 1024;
     let sock = socket2::SockRef::from(socket);
     if sock.recv_buffer_size().is_ok_and(|size| size < REQUEST)
         && let Err(err) = sock.set_recv_buffer_size(REQUEST)
     {
         tracing::warn!(?err, "failed to increase listener receive buffer");
+    }
+    if let Ok(actual) = sock.recv_buffer_size() {
+        tracing::info!(
+            local = ?socket.local_addr(),
+            requested_bytes = REQUEST,
+            actual_bytes = actual,
+            "UDP listener receive buffer"
+        );
     }
 }
 

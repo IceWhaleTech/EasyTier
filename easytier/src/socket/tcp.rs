@@ -306,7 +306,15 @@ pub(crate) async fn bind_tcp_listener(
     if bind_options.bind_device.is_none() && purpose == TcpListenPurpose::PortLease {
         bind_options.bind_device = Some(String::new());
     }
-    let listener = create_tcp_socket(addr, &bind_options).await?.listen(1024)?;
+    // Allow bursts of reconnects after a relay restart, capped by somaxconn.
+    let backlog = if cfg!(target_os = "linux") {
+        32768
+    } else {
+        8192
+    };
+    let listener = create_tcp_socket(addr, &bind_options)
+        .await?
+        .listen(backlog)?;
     Ok(RuntimeTcpListener {
         listener,
         purpose,

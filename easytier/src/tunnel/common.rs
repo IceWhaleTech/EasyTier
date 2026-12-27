@@ -58,7 +58,13 @@ impl Bindable for TcpListener {
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::TCP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
-        Ok(TcpSocket::finalize(socket)?.listen(1024)?)
+        // Allow bursts of reconnects after a relay restart, capped by somaxconn.
+        let backlog = if cfg!(target_os = "linux") {
+            32768
+        } else {
+            8192
+        };
+        Ok(TcpSocket::finalize(socket)?.listen(backlog)?)
     }
 }
 

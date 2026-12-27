@@ -9,7 +9,10 @@ use easytier_core::{
         protocol::{ServerProtocolAdmission, ServerTunnelAcceptor},
         transport::ConnectedUdpSession,
     },
-    socket::udp::UdpSession,
+    socket::{
+        SocketContext,
+        udp::{UdpBindOptions, UdpSession},
+    },
     tunnel::{
         Tunnel, TunnelError,
         framed::{FramedReader, FramedWriter},
@@ -670,6 +673,213 @@ impl QuicAcceptedSession {
 impl ServerTunnelAcceptor for QuicAcceptedSession {
     async fn accept(&mut self) -> anyhow::Result<Box<dyn Tunnel>> {
         Ok(QuicAcceptedSession::accept(self).await?)
+    }
+}
+
+const QUIC_SHARED_MAX_PENDING_HANDSHAKES: usize = 1024;
+const QUIC_SHARED_MAX_INCOMING: usize = 2048;
+
+async fn run_quic_shared_listener(
+    endpoint: Endpoint,
+    local_url: url::Url,
+    handshakes: Arc<Semaphore>,
+    completed: Sender<Result<Box<dyn Tunnel>, TunnelError>>,
+) {
+    let mut complete_tasks = JoinSet::new();
+    let mut pending_incoming: Option<Incoming> = None;
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = complete_tasks.join_next(), if !complete_tasks.is_empty() => {
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => Err(TunnelError::InternalError(
+                        format!("quic accept task failed: {error}"),
+                    )),
+                };
+                if completed.send(result).await.is_err() {
+                    break;
+                }
+            }
+            incoming = endpoint.accept(), if pending_incoming.is_none() => {
+                match incoming {
+                    Some(incoming) => pending_incoming = Some(incoming),
+                    None => break,
+                }
+            }
+            permit = handshakes.clone().acquire_owned(), if pending_incoming.is_some() => {
+                let Ok(handshake_permit) = permit else {
+                    break;
+                };
+                let incoming = pending_incoming.take().unwrap();
+                let remote_addr = incoming.remote_address();
+                match incoming.accept() {
+                    Ok(connecting) => {
+                        complete_tasks.spawn(finish_quic_session_tunnel(
+                            PendingQuicSessionTunnel {
+                                connecting,
+                                endpoint: endpoint.clone(),
+                                local_url: local_url.clone(),
+                                remote_addr,
+                                _handshake_permit: handshake_permit,
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        drop(handshake_permit);
+                        if completed
+                            .send(Err(anyhow::Error::new(error)
+                                .context("quic accept connection failed")
+                                .into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_quic_listen_addr(url: &url::Url) -> Result<SocketAddr, TunnelError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| TunnelError::InvalidAddr(format!("quic listener missing host: {url}")))?;
+    let port = url.port().unwrap_or(11012);
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((host, port))
+        .await?
+        .next()
+        .ok_or_else(|| {
+            TunnelError::InvalidAddr(format!("failed to resolve quic listener address: {url}"))
+        })
+}
+
+struct RunningQuicServerListener {
+    local_url: url::Url,
+    endpoint: Endpoint,
+    completed: Receiver<Result<Box<dyn Tunnel>, TunnelError>>,
+    _accept_task: AbortOnDropHandle<()>,
+}
+
+impl Drop for RunningQuicServerListener {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"listener closed");
+    }
+}
+
+/// Shared single-Endpoint native QUIC server listener.
+///
+/// Serves all incoming QUIC clients for one bound address on a single
+/// `quinn::Endpoint` with bounded concurrent handshakes, avoiding per-peer
+/// Endpoint creation overhead on public relays.
+pub(crate) struct QuicServerListener {
+    url: url::Url,
+    socket_context: SocketContext,
+    inner: Option<RunningQuicServerListener>,
+}
+
+impl std::fmt::Debug for QuicServerListener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QuicServerListener")
+            .field("url", &self.local_url())
+            .field("listening", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl QuicServerListener {
+    pub(crate) fn new(url: url::Url, socket_context: SocketContext) -> Self {
+        Self {
+            url,
+            socket_context,
+            inner: None,
+        }
+    }
+
+    pub(crate) async fn listen(&mut self) -> anyhow::Result<()> {
+        if self.inner.is_some() {
+            return Ok(());
+        }
+        let addr = resolve_quic_listen_addr(&self.url).await?;
+        let bind_device = self
+            .url
+            .path()
+            .trim_matches('/')
+            .split('/')
+            .next()
+            .filter(|dev| !dev.is_empty())
+            .map(str::to_owned);
+        let mut context = self.socket_context.clone();
+        context.ip_version = if addr.is_ipv4() {
+            easytier_core::socket::IpVersion::V4
+        } else {
+            easytier_core::socket::IpVersion::V6
+        };
+        let bind_options = UdpBindOptions::port_bound_listener(addr)
+            .with_context(context)
+            .with_only_v6(addr.is_ipv6())
+            .with_bind_device(bind_device);
+        let socket = crate::socket::udp::create_udp_socket(&bind_options).await?;
+        let runtime = default_runtime().ok_or_else(|| {
+            TunnelError::InternalError("no async runtime found for QUIC listener".to_owned())
+        })?;
+        let mut server_cfg = server_config();
+        server_cfg.max_incoming(QUIC_SHARED_MAX_INCOMING);
+        let wrapped = runtime.wrap_udp_socket(socket.into_std()?)?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(server_cfg),
+            wrapped,
+            runtime,
+        )?;
+        let bound_addr = endpoint.local_addr()?;
+        let local_url = super::build_url_from_socket_addr(&bound_addr.to_string(), "quic");
+        let (completed_tx, completed) = channel(QUIC_SHARED_MAX_PENDING_HANDSHAKES);
+        let accept_task = AbortOnDropHandle::new(tokio::spawn(run_quic_shared_listener(
+            endpoint.clone(),
+            local_url.clone(),
+            Arc::new(Semaphore::new(QUIC_SHARED_MAX_PENDING_HANDSHAKES)),
+            completed_tx,
+        )));
+        self.inner = Some(RunningQuicServerListener {
+            local_url,
+            endpoint,
+            completed,
+            _accept_task: accept_task,
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn accept(&mut self) -> anyhow::Result<Box<dyn Tunnel>> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("QUIC server listener is not started"))?;
+        while let Some(result) = inner.completed.recv().await {
+            match result {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(error) => {
+                    tracing::debug!(?error, "QUIC server handshake failed");
+                }
+            }
+        }
+        Err(TunnelError::Shutdown.into())
+    }
+
+    pub(crate) fn local_url(&self) -> url::Url {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.local_url.clone())
+            .unwrap_or_else(|| self.url.clone())
     }
 }
 

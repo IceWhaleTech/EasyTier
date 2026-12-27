@@ -18,6 +18,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     #[allow(clippy::match_like_matches_macro)]
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
+            "quic" => cfg!(feature = "quic"),
             "faketcp" => cfg!(feature = "faketcp"),
             "unix" => cfg!(unix),
             _ => false,
@@ -29,6 +30,11 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
         request: ExternalListenerRequest,
     ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
         match request.url.scheme() {
+            #[cfg(feature = "quic")]
+            "quic" => Box::new(RuntimeQuicSocketListener::new(
+                request.url,
+                request.socket_context,
+            )),
             #[cfg(feature = "faketcp")]
             "faketcp" => Box::new(RuntimeFakeTcpSocketListener::new(
                 request.url,
@@ -38,6 +44,41 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
             "unix" => Box::new(RuntimeUnixStreamListener::new(request.url)),
             scheme => unreachable!("core requested unsupported external listener: {scheme}"),
         }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct RuntimeQuicSocketListener {
+    inner: crate::tunnel::quic::QuicServerListener,
+}
+
+#[cfg(feature = "quic")]
+impl RuntimeQuicSocketListener {
+    fn new(url: url::Url, socket_context: easytier_core::socket::SocketContext) -> Self {
+        Self {
+            inner: crate::tunnel::quic::QuicServerListener::new(url, socket_context),
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[async_trait]
+impl SocketListener for RuntimeQuicSocketListener {
+    type Accepted = AcceptedTransport<RuntimeTcpSocket>;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        self.inner.listen().await
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let local_url = self.inner.local_url();
+        let tunnel = self.inner.accept().await?;
+        Ok(AcceptedTransport::Tunnel { tunnel, local_url })
+    }
+
+    fn local_url(&self) -> url::Url {
+        self.inner.local_url()
     }
 }
 
@@ -172,12 +213,96 @@ mod tests {
     fn external_listener_capabilities_follow_native_build() {
         let factory = RuntimeExternalListenerFactory;
 
+        assert_eq!(factory.supports_scheme("quic"), cfg!(feature = "quic"));
         assert_eq!(
             factory.supports_scheme("faketcp"),
             cfg!(feature = "faketcp")
         );
         assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
         assert!(!factory.supports_scheme("tcp"));
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn shared_quic_listener_serves_multiple_concurrent_clients() {
+        use easytier_core::connectivity::transport::{UdpSessionMode, connect_udp};
+        use easytier_core::packet::ZCPacket;
+        use futures::{SinkExt, StreamExt};
+
+        let mut listener = RuntimeQuicSocketListener::new(
+            "quic://127.0.0.1:0".parse().unwrap(),
+            easytier_core::socket::SocketContext::default(),
+        );
+        SocketListener::listen(&mut listener).await.unwrap();
+        let server_url = SocketListener::local_url(&listener);
+        let server_addr: std::net::SocketAddr = format!(
+            "{}:{}",
+            server_url.host_str().unwrap(),
+            server_url.port().unwrap()
+        )
+        .parse()
+        .unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..3 {
+                let AcceptedTransport::Tunnel { tunnel, .. } =
+                    SocketListener::accept(&mut listener).await.unwrap()
+                else {
+                    panic!("shared QUIC listener must return AcceptedTransport::Tunnel");
+                };
+                handlers.spawn(async move {
+                    let (mut rx, mut tx) = tunnel.split();
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    tx.send(pkt).await.unwrap();
+                    tx.flush().await.unwrap();
+                    // Keep the QUIC connection alive until the client finishes reading and closes.
+                    let _ = rx.next().await;
+                });
+            }
+            while let Some(res) = handlers.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        let runtime = crate::host_runtime::native_host_runtime();
+        let mut clients = tokio::task::JoinSet::new();
+        for i in 0..3u8 {
+            let runtime = runtime.clone();
+            let server_url = server_url.clone();
+            clients.spawn(async move {
+                let session = connect_udp(
+                    runtime,
+                    server_addr,
+                    Vec::new(),
+                    easytier_core::socket::udp::UdpBindOptions::direct_connect(),
+                    UdpSessionMode::Classified(
+                        easytier_core::socket::udp::UdpSessionProtocol::Quic,
+                    ),
+                )
+                .await
+                .unwrap();
+                let tunnel = crate::tunnel::quic::upgrade_connected(session, server_url)
+                    .await
+                    .unwrap();
+                let (mut rx, mut tx) = tunnel.split();
+                let payload = format!("shared-quic-{i}");
+                tx.send(ZCPacket::new_with_payload(payload.as_bytes()))
+                    .await
+                    .unwrap();
+                let echoed = rx.next().await.unwrap().unwrap();
+                assert_eq!(echoed.payload(), payload.as_bytes());
+            });
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(res) = clients.join_next().await {
+                res.unwrap();
+            }
+            accept_task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]
