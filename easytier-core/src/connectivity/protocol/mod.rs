@@ -134,7 +134,9 @@ impl ServerProtocolAdmissionController {
     }
 
     pub fn quic() -> Self {
-        Self::new(1024, 128)
+        // Allow 1,024 concurrent handshakes and 4,096 active accepted UDP
+        // sessions so public relays can absorb reconnect bursts cleanly.
+        Self::new(4096, 1024)
     }
 }
 

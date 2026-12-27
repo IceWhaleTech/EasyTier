@@ -164,6 +164,19 @@ impl RuntimeUdpSocketFactory {
     }
 }
 
+/// Shared UDP/QUIC listeners need room for bursts from many peers. Linux
+/// normally doubles the requested size for packet metadata, subject to rmem_max.
+#[cfg(target_os = "linux")]
+fn tune_udp_listener_recv_buffer(socket: &UdpSocket) {
+    const REQUEST: usize = 4 * 1024 * 1024;
+    let sock = socket2::SockRef::from(socket);
+    if sock.recv_buffer_size().is_ok_and(|size| size < REQUEST)
+        && let Err(err) = sock.set_recv_buffer_size(REQUEST)
+    {
+        tracing::warn!(?err, "failed to increase listener receive buffer");
+    }
+}
+
 /// Creates a host-owned UDP socket, including any required protection, before
 /// it can be used by DNS, a route probe, or a virtual socket adapter.
 pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Result<UdpSocket> {
@@ -171,7 +184,7 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
     let bind_addr = options
         .local_addr
         .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
-    Ok(bind::<UdpSocket>()
+    let socket = bind::<UdpSocket>()
         .addr(bind_addr)
         .dev(factory.bind_device_for(options))
         .net_ns(NetNS::from_socket_context(&options.context))
@@ -183,7 +196,12 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
         .maybe_socket_mark(options.context.socket_mark)
         .need_protect(options.need_protect)
         .call()
-        .await?)
+        .await?;
+    #[cfg(target_os = "linux")]
+    if matches!(options.purpose, UdpSocketPurpose::PortBoundListener) {
+        tune_udp_listener_recv_buffer(&socket);
+    }
+    Ok(socket)
 }
 
 #[async_trait]

@@ -26,6 +26,10 @@ use super::{ClientAdapter, ServerAdapter};
 #[derive(Default)]
 struct WebSocketAdapter;
 
+/// Allow bursts of concurrent WS/WSS handshakes on public relays without
+/// head-of-line blocking when a slow peer stalls until `SERVER_HANDSHAKE_TIMEOUT`.
+const MAX_PENDING_HANDSHAKES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
 fn supports_scheme(scheme: &str) -> bool {
     matches!(scheme, "ws" | "wss")
 }
@@ -67,7 +71,7 @@ impl ServerProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
     }
 
     fn max_pending_tcp_upgrades(&self, scheme: &str) -> Option<NonZeroUsize> {
-        supports_scheme(scheme).then_some(NonZeroUsize::MIN)
+        supports_scheme(scheme).then_some(MAX_PENDING_HANDSHAKES)
     }
 
     async fn upgrade_tcp(
@@ -100,5 +104,24 @@ impl ServerProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
         _remote_url: Option<url::Url>,
     ) -> anyhow::Result<ServerProtocolUpgrade> {
         anyhow::bail!("WebSocket protocol requires a TCP transport")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_adapter_allows_concurrent_handshakes() {
+        let adapter = WebSocketAdapter;
+        assert_eq!(
+            adapter.max_pending_tcp_upgrades("ws"),
+            Some(MAX_PENDING_HANDSHAKES)
+        );
+        assert_eq!(
+            adapter.max_pending_tcp_upgrades("wss"),
+            Some(MAX_PENDING_HANDSHAKES)
+        );
+        assert_eq!(adapter.max_pending_tcp_upgrades("tcp"), None);
     }
 }

@@ -630,13 +630,17 @@ impl QuicAcceptedSession {
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
             "no async runtime found".to_owned(),
         ))?;
+        // Quinn can receive a burst before accept() runs. Queue two handshake
+        // batches (2,048) without increasing the active handshake concurrency cap.
+        let mut server_cfg = server_config();
+        server_cfg.max_incoming(2048);
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
-            Some(server_config()),
+            Some(server_cfg),
             socket,
             runtime,
         )?;
-        let (completed_tx, completed) = channel(100);
+        let (completed_tx, completed) = channel(1024);
         let accept_task = AbortOnDropHandle::new(tokio::spawn(run_quic_accepted_session(
             endpoint,
             local_url,

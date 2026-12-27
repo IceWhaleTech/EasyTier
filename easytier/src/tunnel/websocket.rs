@@ -14,7 +14,7 @@ use futures::{Sink, StreamExt};
 use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -208,6 +208,30 @@ fn get_insecure_tls_cert<'a>() -> (
     (vec![cert_der], private_key.into())
 }
 
+fn build_tls_acceptor() -> Result<TlsAcceptor, TunnelError> {
+    let (certificates, private_key) = get_insecure_tls_cert();
+    // Do not rely on another tunnel initializing the global provider.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .with_context(|| "Failed to select TLS protocol versions")?
+    .with_no_client_auth()
+    .with_single_cert(certificates, private_key)
+    .with_context(|| "Failed to create server config")?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+fn shared_tls_acceptor() -> Result<TlsAcceptor, TunnelError> {
+    // Generating a self-signed certificate and rustls ServerConfig per connection
+    // becomes a major CPU bottleneck during WSS reconnect bursts on public relays.
+    static ACCEPTOR: OnceLock<Result<TlsAcceptor, String>> = OnceLock::new();
+    match ACCEPTOR.get_or_init(|| build_tls_acceptor().map_err(|err| err.to_string())) {
+        Ok(acceptor) => Ok(acceptor.clone()),
+        Err(err) => Err(TunnelError::InternalError(err.clone())),
+    }
+}
+
 pub(crate) async fn upgrade_accepted<S>(
     stream: S,
     local_url: url::Url,
@@ -218,17 +242,8 @@ where
     let peer_addr = stream.peer_addr()?;
     let mut remote_url = socket_url(local_url.scheme(), peer_addr);
     let stream = if is_wss(&local_url)? {
-        let (certificates, private_key) = get_insecure_tls_cert();
-        // Do not rely on another tunnel initializing the global provider.
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .with_context(|| "Failed to select TLS protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .with_context(|| "Failed to create server config")?;
-        Either::Left(TlsAcceptor::from(Arc::new(config)).accept(stream).await?)
+        let acceptor = shared_tls_acceptor()?;
+        Either::Left(acceptor.accept(stream).await?)
     } else {
         Either::Right(stream)
     };
@@ -544,5 +559,53 @@ pub mod tests {
             .map(|(_, v)| v.into_owned())
             .unwrap();
         assert_eq!(proxy_addr, peer_addr.to_string());
+    }
+
+    #[tokio::test]
+    async fn shared_tls_acceptor_supports_concurrent_wss_upgrades() {
+        let first = shared_tls_acceptor().unwrap();
+        let second = shared_tls_acceptor().unwrap();
+        assert!(Arc::ptr_eq(first.config(), second.config()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wss_url: url::Url = format!("wss://{addr}/").parse().unwrap();
+
+        let server = tokio::spawn({
+            let wss_url = wss_url.clone();
+            async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let url = wss_url.clone();
+                    tasks.spawn(async move {
+                        upgrade_accepted(RuntimeTcpSocket::new(stream), url)
+                            .await
+                            .unwrap()
+                    });
+                }
+                while let Some(res) = tasks.join_next().await {
+                    res.unwrap();
+                }
+            }
+        });
+
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let url = wss_url.clone();
+            clients.spawn(async move {
+                let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                upgrade_connected(RuntimeTcpSocket::new(stream), url)
+                    .await
+                    .unwrap()
+            });
+        }
+        while let Some(res) = clients.join_next().await {
+            res.unwrap();
+        }
+        timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
