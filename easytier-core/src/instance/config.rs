@@ -31,7 +31,7 @@ use easytier_proto::common::CompressionAlgoPb;
 use super::{CoreConnectivityConfig, CoreConnectivityMode, CoreInstanceConfig};
 
 const OSPF_UPDATE_MY_FOREIGN_NETWORK_INTERVAL_SEC: u64 = 10;
-const MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK: usize = 3;
+const MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK: usize = 8;
 
 /// Host facts and policy that cannot be derived from the shared TOML model.
 ///

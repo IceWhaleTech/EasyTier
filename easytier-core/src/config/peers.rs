@@ -257,7 +257,7 @@ impl PeerRuntimeSnapshot {
             peer_group_memberships: Vec::new(),
             acl_group_declarations: Vec::new(),
             ospf_update_my_foreign_network_interval_sec: 10,
-            max_direct_conns_per_peer_in_foreign_network: 3,
+            max_direct_conns_per_peer_in_foreign_network: 8,
             hmac_secret_digest: false,
         }
     }

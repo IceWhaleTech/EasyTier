@@ -397,7 +397,11 @@ impl Peer {
     pub fn get_directly_connections(&self) -> DashSet<uuid::Uuid> {
         self.conns
             .iter()
-            .filter(|entry| !(entry.value()).is_hole_punched())
+            // A connection can remain in the map briefly after it has closed,
+            // while the asynchronous close-event listener is removing it.
+            // Do not let that stale entry consume the foreign-network direct
+            // connection quota.
+            .filter(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
             .map(|entry| (entry.value()).get_conn_id())
             .collect()
     }
@@ -779,5 +783,42 @@ mod tests {
         .unwrap();
 
         peer.close_peer_conn(&conn_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directly_connections_excludes_closed_conn() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (conn_id, server) = add_connection(&peer, sender, Some(1_000)).await;
+        assert!(peer.get_directly_connections().contains(&conn_id));
+
+        // Stop background cleanup so the closed entry stays in `peer.conns`,
+        // mirroring the brief race window before async close-event removal.
+        peer.shutdown_notifier.notify_one();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while !peer.close_event_sender.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(server);
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.conns.get(&conn_id).is_some_and(|c| !c.is_closed()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            peer.conns.contains_key(&conn_id),
+            "stale closed entry should still be present in map"
+        );
+        assert!(
+            !peer.get_directly_connections().contains(&conn_id),
+            "closed direct connection must not consume foreign-network quota"
+        );
     }
 }

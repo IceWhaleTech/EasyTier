@@ -31,6 +31,10 @@ impl PeerAcceptedTunnelHandler {
     }
 }
 
+fn is_expected_direct_limit_error(error: &impl std::fmt::Display) -> bool {
+    error.to_string().contains("too many direct conns")
+}
+
 #[async_trait]
 impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
     async fn handle_tunnel(&self, tunnel: Box<dyn Tunnel>) -> anyhow::Result<()> {
@@ -64,6 +68,19 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
             return Err(anyhow::anyhow!(error));
         };
         if let Err(error) = peer_manager.add_tunnel_as_server(tunnel).await {
+            // A public relay intentionally rejects additional direct
+            // connections after the per-peer cap is reached. This is an
+            // expected admission decision rather than a listener failure, so
+            // keep it out of error logs and UI events.
+            if is_expected_direct_limit_error(&error) {
+                tracing::debug!(
+                    error = %error,
+                    local = %local_url,
+                    remote = %remote_url,
+                    "direct connection rejected at per-peer limit"
+                );
+                return Ok(());
+            }
             self.events.emit(CoreEvent::TunnelAdmissionFailed {
                 local_url,
                 remote_url,
@@ -162,5 +179,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(recorder.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn direct_limit_error_classifier_matches_direct_and_wrapped_errors() {
+        assert!(is_expected_direct_limit_error(&anyhow::anyhow!(
+            "too many direct conns, cur: 8, max: 8"
+        )));
+        assert!(is_expected_direct_limit_error(&anyhow::anyhow!(
+            "foreign network admission failed: too many direct conns, cur: 8, max: 8"
+        )));
+        assert!(!is_expected_direct_limit_error(&anyhow::anyhow!(
+            "network identity not match"
+        )));
     }
 }
