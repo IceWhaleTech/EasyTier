@@ -255,6 +255,14 @@ impl PeerRpcManagerTransport for RpcTransport {
         self.my_peer_id
     }
 
+    fn route_rpc_timed_out(&self, peer: PeerId, start: std::time::Instant) {
+        if let Some(map) = self.peer_map.upgrade()
+            && let Some(direct) = map.get_peer_by_id(peer)
+        {
+            direct.route_rpc_timed_out(start);
+        }
+    }
+
     async fn send(&self, msg: ZCPacket, dst_peer_id: PeerId) -> anyhow::Result<()> {
         tracing::debug!(
             "foreign network manager send rpc to peer: {:?}",
@@ -263,7 +271,7 @@ impl PeerRpcManagerTransport for RpcTransport {
         let peer_map = self
             .peer_map
             .upgrade()
-            .ok_or(anyhow::anyhow!("peer map is gone"))?;
+            .ok_or(crate::tunnel::TunnelError::Shutdown)?;
 
         // send to ourselves so we can handle it in forward logic.
         peer_map.send_msg_directly(msg, self.my_peer_id).await?;
@@ -356,7 +364,7 @@ struct ForeignNetworkEntry {
 
     bps_limiter: Option<ArcByteLimiter>,
 
-    peer_center: Arc<PeerCenterInstance>,
+    peer_center: Option<PeerCenterInstance>,
 
     traffic_metrics: Arc<TrafficMetricRecorder>,
     event_handler_started: AtomicBool,
@@ -473,13 +481,17 @@ impl ForeignNetworkEntry {
 
         let bps_limiter = parent_context.foreign_forward_limiter(&network.network_name);
 
-        let peer_center = Arc::new(PeerCenterInstance::new(Arc::new(
-            PeerMapWithPeerRpcManager {
-                peer_map: peer_map.clone(),
-                rpc_mgr: peer_rpc.clone(),
-                network_name: peer_context.network_name(),
-            },
-        )));
+        // Public servers aren't elected as centers by regular peers. Forwarding
+        // uses least-hop OSPF, which only needs latency data to break ties.
+        let parent_flags = parent_context.flags();
+        let peer_center =
+            (relay_data && parent_flags.latency_first && !parent_flags.disable_p2p).then(|| {
+                PeerCenterInstance::new(Arc::new(PeerMapWithPeerRpcManager {
+                    peer_map: peer_map.clone(),
+                    rpc_mgr: peer_rpc.clone(),
+                    network_name: peer_context.network_name(),
+                }))
+            });
 
         Self {
             my_peer_id,
@@ -533,9 +545,9 @@ impl ForeignNetworkEntry {
             .await
             .unwrap();
 
-        route
-            .set_route_cost_fn(self.peer_center.get_cost_calculator())
-            .await;
+        if let Some(center) = &self.peer_center {
+            route.set_route_cost_fn(center.get_cost_calculator()).await;
+        }
 
         self.peer_map.add_route(route).await;
     }
@@ -596,7 +608,9 @@ impl ForeignNetworkEntry {
         self.run_relay_session_gc_routine().await;
         self.run_parent_feature_flag_sync_routine().await;
         self.peer_rpc.run();
-        self.peer_center.init().await;
+        if let Some(center) = &self.peer_center {
+            center.init().await;
+        }
     }
 
     async fn stop(&self) {
@@ -604,7 +618,9 @@ impl ForeignNetworkEntry {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         drop(tasks);
-        self.peer_center.stop().await;
+        if let Some(center) = &self.peer_center {
+            center.stop().await;
+        }
         self.peer_rpc.stop().await;
         self.peer_map.clear_resources().await;
         self.peer_context.stop().await;
@@ -1234,7 +1250,7 @@ impl ForeignNetworkManager {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            tracing::error!("global event handler at foreign network manager exit");
+            tracing::debug!(%network_name, "global event handler at foreign network manager exit");
             if let Some(traffic_metrics) = traffic_metrics.upgrade() {
                 traffic_metrics.clear_peer_cache();
             }
@@ -1524,7 +1540,7 @@ impl ForeignNetworkPacketRouter {
                         match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                tracing::error!("secure session not found");
+                                tracing::debug!("secure session not found");
                                 continue;
                             }
                             Err(e) => {

@@ -118,7 +118,18 @@ impl CoreEventSink for GlobalCtx {
                 format!("error: {error}, retry listen later..."),
             ),
             CoreEvent::ListenerAcceptedSocketHandleFailed { url, error } => {
-                tracing::error!(%url, %error, "accepted socket handler failed");
+                if error.contains("deadline has elapsed")
+                    || error.contains("tls handshake eof")
+                    || error.contains("Connection reset by peer")
+                    || error.contains("Socket not connected")
+                    || error.contains("Broken pipe")
+                    || error.contains("UnexpectedEof")
+                    || error.contains("conn closed during wait handshake response")
+                {
+                    tracing::debug!(%url, %error, "accepted socket handler failed");
+                } else {
+                    tracing::error!(%url, %error, "accepted socket handler failed");
+                }
                 return;
             }
             CoreEvent::TunnelAccepted {

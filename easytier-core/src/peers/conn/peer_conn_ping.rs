@@ -375,7 +375,7 @@ impl PeerConnPinger {
             );
 
             if loss_counter.load(Ordering::Relaxed) >= 5 {
-                tracing::warn!(
+                tracing::info!(
                     ?ret,
                     ?self,
                     ?loss_rate_1,

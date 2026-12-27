@@ -303,15 +303,26 @@ impl<T: Tunnel> MpscTunnel<T> {
 
         let task = tokio::spawn(async move {
             loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
-                    tracing::error!(?e, "forward error");
-                    break;
+                match Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+                    Ok(()) => {}
+                    Err(TunnelError::Shutdown) => {
+                        tracing::debug!("tunnel sender closed");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(?e, "forward error");
+                        break;
+                    }
                 }
             }
             rx.close();
             drop(rx);
-            let close_ret = timeout(Duration::from_secs(5), sink.close()).await;
-            tracing::warn!(?close_ret, "mpsc close sink");
+            match timeout(Duration::from_secs(5), sink.close()).await {
+                Ok(Ok(())) | Ok(Err(TunnelError::Shutdown)) => {
+                    tracing::debug!("tunnel sink closed");
+                }
+                err => tracing::warn!(?err, "failed to close tunnel sink"),
+            }
         });
 
         Self {

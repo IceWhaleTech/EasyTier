@@ -14,6 +14,7 @@ use crate::{
 #[auto_impl::auto_impl(Arc)]
 pub trait PeerRpcManagerTransport: Send + Sync + 'static {
     fn my_peer_id(&self) -> PeerId;
+    fn route_rpc_timed_out(&self, _peer: PeerId, _start: std::time::Instant) {}
     async fn send(&self, msg: ZCPacket, dst_peer_id: PeerId) -> anyhow::Result<()>;
     async fn recv(&self) -> anyhow::Result<ZCPacket>;
 }
@@ -68,7 +69,13 @@ impl PeerRpcManager {
             while let Some(Ok(packet)) = rx.next().await {
                 let dst_peer_id = packet.peer_manager_header().unwrap().to_peer_id.into();
                 if let Err(e) = tspt.send(packet, dst_peer_id).await {
-                    tracing::error!("send to rpc tspt error: {:?}", e);
+                    if e.downcast_ref::<crate::tunnel::TunnelError>()
+                        .is_some_and(|err| matches!(err, crate::tunnel::TunnelError::Shutdown))
+                    {
+                        tracing::debug!(dst_peer_id, "RPC transport closed");
+                    } else {
+                        tracing::debug!(error = ?e, dst_peer_id, "send to rpc tspt failed");
+                    }
                 }
             }
         });
@@ -76,8 +83,8 @@ impl PeerRpcManager {
         let tspt = self.tspt.clone();
         self.tasks.lock().unwrap().spawn(async move {
             while let Ok(packet) = tspt.recv().await {
-                if let Err(e) = tx.send(packet).await {
-                    tracing::error!("send to rpc tspt error: {:?}", e);
+                if let Err(error) = tx.send(packet).await {
+                    tracing::debug!(?error, "RPC receiver closed");
                 }
             }
         });
@@ -99,6 +106,10 @@ impl PeerRpcManager {
 
     pub fn rpc_server(&self) -> &rpc::server::Server {
         self.bidirect_rpc.rpc_server()
+    }
+
+    pub(crate) fn route_rpc_timed_out(&self, peer: PeerId, start: std::time::Instant) {
+        self.tspt.route_rpc_timed_out(peer, start);
     }
 
     pub fn my_peer_id(&self) -> PeerId {

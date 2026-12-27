@@ -152,7 +152,7 @@ impl BidirectRpcManager {
                         packet
                     }
                     else => {
-                        tracing::warn!("rpc transport read aborted, exiting");
+                        tracing::debug!("rpc transport read aborted, exiting");
                         r_clone.store(false, Ordering::Relaxed);
                         break;
                     }
@@ -208,7 +208,7 @@ impl BidirectRpcManager {
                         break;
                     }
                     None => {
-                        tracing::warn!("peer rpc transport read aborted, exiting");
+                        tracing::debug!("peer rpc transport read aborted, exiting");
                         e_clone.lock().unwrap().replace(Error::Shutdown);
                         r_clone.store(false, Ordering::Relaxed);
                         break;

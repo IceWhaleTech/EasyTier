@@ -1728,8 +1728,8 @@ impl PeerConn {
                         }
                     } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
-                        if let Err(e) = ctrl_sender.send(zc_packet) {
-                            tracing::error!(?e, "peer conn send ctrl resp error");
+                        if ctrl_sender.send(zc_packet).is_err() {
+                            tracing::trace!("ignoring Pong without a pending ping");
                         }
                     } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
                         .await
@@ -1739,7 +1739,7 @@ impl PeerConn {
                     }
                 }
 
-                tracing::info!("end recving peer conn packet");
+                tracing::debug!("end recving peer conn packet");
 
                 drop(sink);
                 close_event_notifier.notify_close();
@@ -1783,7 +1783,7 @@ impl PeerConn {
                     pingpong.pingpong().await;
                 }
 
-                tracing::warn!(?pingpong, "pingpong task exit");
+                tracing::debug!(?pingpong, "pingpong task exit");
 
                 close_event_notifier.notify_close();
 
@@ -1896,6 +1896,13 @@ impl PeerConn {
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
+    }
+
+    pub(super) fn rpc_link_quality(&self) -> (u64, u32) {
+        (
+            self.latency_stats.get_latency_us(),
+            self.loss_rate_stats.load(Ordering::Relaxed),
+        )
     }
 
     pub fn get_stats(&self) -> PeerConnStats {

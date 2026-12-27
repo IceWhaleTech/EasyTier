@@ -35,6 +35,14 @@ fn is_expected_direct_limit_error(error: &impl std::fmt::Display) -> bool {
     error.to_string().contains("too many direct conns")
 }
 
+fn is_transient_admission_error(error: &impl std::fmt::Display) -> bool {
+    let msg = error.to_string();
+    msg.contains("deadline has elapsed")
+        || msg.contains("conn closed during wait handshake response")
+        || msg.contains("UnexpectedEof")
+        || msg.contains("Connection reset by peer")
+}
+
 #[async_trait]
 impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
     async fn handle_tunnel(&self, tunnel: Box<dyn Tunnel>) -> anyhow::Result<()> {
@@ -55,7 +63,7 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
             local_url: local_url.clone(),
             remote_url: remote_url.clone(),
         });
-        tracing::info!(ret = ?tunnel, "conn accepted");
+        tracing::debug!(ret = ?tunnel, "conn accepted");
 
         let Some(peer_manager) = self.peer_manager.upgrade() else {
             let error = "peer manager is gone, cannot handle tunnel".to_owned();
@@ -81,12 +89,21 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
                 );
                 return Ok(());
             }
-            self.events.emit(CoreEvent::TunnelAdmissionFailed {
-                local_url,
-                remote_url,
-                error: error.to_string(),
-            });
-            tracing::error!(?error, "handle conn error");
+            if is_transient_admission_error(&error) {
+                tracing::debug!(
+                    error = %error,
+                    local = %local_url,
+                    remote = %remote_url,
+                    "transient handshake failure during admission"
+                );
+            } else {
+                self.events.emit(CoreEvent::TunnelAdmissionFailed {
+                    local_url,
+                    remote_url,
+                    error: error.to_string(),
+                });
+                tracing::error!(?error, "handle conn error");
+            }
             return Err(error.into());
         }
         Ok(())

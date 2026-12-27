@@ -888,10 +888,19 @@ type PeerConnInfo = crate::proto::peer_rpc::route_conn_peer_list::PeerConnInfo;
 
 /// Attempts to update the `new` RoutePeerInfo based on the `old` RoutePeerInfo.
 fn try_update_new_peer_info(old: &RoutePeerInfo, new: &mut RoutePeerInfo) -> bool {
+    // Spread the hourly refresh of foreign routes created together during a relay restart.
+    let refresh_period = if new
+        .feature_flag
+        .is_some_and(|f| f.is_public_server && f.disable_p2p)
+    {
+        UPDATE_PEER_INFO_PERIOD - Duration::from_secs(new.peer_route_id % 120)
+    } else {
+        UPDATE_PEER_INFO_PERIOD
+    };
     let need_update_periodically = if let Ok(Ok(d)) =
         SystemTime::try_from(old.last_update.unwrap_or_default()).map(|x| x.elapsed())
     {
-        d > UPDATE_PEER_INFO_PERIOD
+        d > refresh_period
     } else {
         true
     };
@@ -3577,9 +3586,13 @@ impl PeerRouteServiceImpl {
         ctrl.set_raw_input(raw_request.into());
 
         drop(_session_lock);
+        let request_start = std::time::Instant::now();
         let ret = rpc_stub
             .sync_route_info(ctrl, SyncRouteInfoRequest::default())
             .await;
+        if matches!(&ret, Err(rpc_types::error::Error::Timeout(_))) {
+            peer_rpc.route_rpc_timed_out(dst_peer_id, request_start);
+        }
         let _session_lock = session.lock.lock();
 
         tracing::debug!(
@@ -3603,13 +3616,21 @@ impl PeerRouteServiceImpl {
 
         match ret.as_ref() {
             Err(e) => {
-                tracing::error!(
-                    ?ret,
-                    ?my_peer_id,
-                    ?dst_peer_id,
-                    ?e,
-                    "sync_route_info failed"
-                );
+                if matches!(e, rpc_types::error::Error::Timeout(_)) {
+                    tracing::debug!(
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        "route sync timed out, backing off"
+                    );
+                } else {
+                    tracing::error!(
+                        ?ret,
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        ?e,
+                        "sync_route_info failed"
+                    );
+                }
                 session
                     .need_sync_initiator_info
                     .store(true, Ordering::Relaxed);
@@ -3852,7 +3873,7 @@ impl RouteSessionManager {
     }
 
     fn stop_session(&self, peer_id: PeerId) -> Result<(), Error> {
-        tracing::warn!(?peer_id, "stop ospf sync session");
+        tracing::debug!(?peer_id, "stop ospf sync session");
         let Some(service_impl) = self.service_impl.upgrade() else {
             return Err(Error::Stopped);
         };
@@ -3972,7 +3993,7 @@ impl RouteSessionManager {
             }
 
             if new_initiator_dst != cur_dst_peer_id_to_initiate {
-                tracing::warn!(
+                tracing::debug!(
                     "new_initiator: {:?}, prev: {:?}, my_id: {:?}",
                     new_initiator_dst,
                     cur_dst_peer_id_to_initiate,

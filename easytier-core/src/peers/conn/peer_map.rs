@@ -193,10 +193,19 @@ impl PeerMap {
 
         match self.get_peer_by_id(dst_peer_id) {
             Some(peer) => {
+                // Do not redirect data, forwarded traffic or replies.
+                if msg.peer_manager_header().is_some_and(|hdr| {
+                    hdr.packet_type == crate::packet::PacketType::RpcReq as u8
+                        && hdr.from_peer_id.get() == self.my_peer_id
+                        && hdr.to_peer_id.get() == dst_peer_id
+                }) && self.context.feature_flags().is_public_server
+                {
+                    return peer.send_relay_rpc(msg).await;
+                }
                 peer.send_msg(msg).await?;
             }
             None => {
-                tracing::error!("no peer for dst_peer_id: {}", dst_peer_id);
+                tracing::debug!("no peer for dst_peer_id: {}", dst_peer_id);
                 return Err(Error::RouteError(Some(format!(
                     "peer map sengmsg directly no connected dst_peer_id: {}",
                     dst_peer_id

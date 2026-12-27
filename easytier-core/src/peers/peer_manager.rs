@@ -3215,8 +3215,12 @@ impl PeerPacketRouter {
                 false,
             )
             .await;
-            if ret.is_err() {
-                tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
+            if let Err(err) = &ret {
+                if matches!(err, Error::RouteError(_) | Error::PeerNoConnectionError(_)) {
+                    tracing::debug!(?ret, ?to_peer_id, ?from_peer_id, "forward packet dropped");
+                } else {
+                    tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
+                }
             }
         } else {
             for packet in ret.into_batch() {

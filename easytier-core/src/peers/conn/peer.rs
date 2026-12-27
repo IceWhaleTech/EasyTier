@@ -36,6 +36,42 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+// One bounded hint per peer, independent of RPC and session counts. Multiple
+// frames on one path are fine. Mixed paths make the timeout ambiguous.
+#[derive(Default)]
+struct RelayRpcPath {
+    last: Option<(PeerConnId, Instant)>,
+    previous_path_at: Option<Instant>,
+    failed: Option<(PeerConnId, Instant)>,
+}
+
+impl RelayRpcPath {
+    fn sent(&mut self, id: PeerConnId, at: Instant) {
+        if let Some((last, time)) = self.last
+            && last != id
+        {
+            self.previous_path_at = Some(time);
+        }
+        self.last = Some((id, at));
+    }
+
+    fn timed_out(&mut self, start: Instant, now: Instant) {
+        if let Some((id, time)) = self.last
+            && time >= start
+            && self.previous_path_at.is_none_or(|t| t < start)
+        {
+            self.failed = Some((id, now));
+        }
+    }
+
+    fn avoid(&self, now: Instant) -> Option<PeerConnId> {
+        // Cover the maximum five-second backoff and one three-second RPC.
+        self.failed
+            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(8))
+            .map(|(id, _)| id)
+    }
+}
+
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
@@ -68,6 +104,7 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
+    relay_rpc: Mutex<RelayRpcPath>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -108,7 +145,7 @@ impl Peer {
                                 break;
                             }
                             let ret = ret.unwrap();
-                            tracing::warn!(
+                            tracing::debug!(
                                 ?peer_node_id,
                                 ?ret,
                                 "notified that peer conn is closed",
@@ -143,7 +180,7 @@ impl Peer {
 
                         _ = shutdown_notifier_copy.notified() => {
                             close_event_receiver.close();
-                            tracing::warn!(?peer_node_id, "peer close event listener notified");
+                            tracing::debug!(?peer_node_id, "peer close event listener notified");
                         }
                     }
                 }
@@ -186,6 +223,7 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
+            relay_rpc: Mutex::new(RelayRpcPath::default()),
             flow_bindings,
             data_active,
             peer_identity_type,
@@ -239,7 +277,7 @@ impl Peer {
                 let _ = waiter.recv().await;
             }
             if let Err(e) = close_event_sender.send(conn_id).await {
-                tracing::warn!(?conn_id, "failed to send close event: {}", e);
+                tracing::debug!(?conn_id, "failed to send close event: {}", e);
             }
         });
 
@@ -302,6 +340,46 @@ impl Peer {
         tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
             bucket, conn_id = ?conn.get_conn_id(), "created flow binding");
         Some(conn)
+    }
+
+    pub(crate) fn route_rpc_timed_out(&self, start: Instant) {
+        self.relay_rpc.lock().timed_out(start, Instant::now());
+    }
+
+    pub(super) async fn send_relay_rpc(&self, msg: ZCPacket) -> Result<(), Error> {
+        const LOSS_PERCENT: u32 = 10;
+        let Some(default) = self.select_conn() else {
+            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+        };
+        let avoid = self.relay_rpc.lock().avoid(Instant::now());
+        let (rtt, loss) = default.rpc_link_quality();
+        let id = default.get_conn_id();
+        // A new path has zero RTT until its first pong. Only depart from
+        // the normal data path when there is a measured, loss-free alternative.
+        let chosen = if rtt == 0 || loss >= LOSS_PERCENT || Some(id) == avoid || default.is_closed()
+        {
+            self.conns
+                .iter()
+                .filter_map(|conn| {
+                    let conn = conn.value();
+                    let cid = conn.get_conn_id();
+                    let (crtt, closs) = conn.rpc_link_quality();
+                    if cid == id || Some(cid) == avoid || conn.is_closed() || crtt == 0 || closs > 0
+                    {
+                        return None;
+                    }
+                    Some((crtt, conn.clone()))
+                })
+                .min_by_key(|(crtt, _)| *crtt)
+                .map(|(_, conn)| conn)
+                .unwrap_or(default)
+        } else {
+            default
+        };
+        self.relay_rpc
+            .lock()
+            .sent(chosen.get_conn_id(), Instant::now());
+        chosen.send_msg(msg).await
     }
 
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
@@ -820,5 +898,26 @@ mod tests {
             !peer.get_directly_connections().contains(&conn_id),
             "closed direct connection must not consume foreign-network quota"
         );
+    }
+
+    #[test]
+    fn relay_rpc_path_tracks_single_path_timeout_and_expiry() {
+        let mut hint = RelayRpcPath::default();
+        let a = PeerConnId::new_v4();
+        let b = PeerConnId::new_v4();
+        let start = Instant::now();
+
+        hint.sent(a, start + Duration::from_millis(10));
+        let end = start + Duration::from_secs(3);
+        hint.timed_out(start, end);
+        assert_eq!(hint.avoid(end + Duration::from_secs(7)), Some(a));
+        assert_eq!(hint.avoid(end + Duration::from_secs(8)), None);
+
+        // Mixed paths during the same RPC window make attribution ambiguous.
+        let mut mixed = RelayRpcPath::default();
+        mixed.sent(a, start + Duration::from_millis(10));
+        mixed.sent(b, start + Duration::from_millis(20));
+        mixed.timed_out(start, end);
+        assert_eq!(mixed.avoid(end), None);
     }
 }
