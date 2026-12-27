@@ -53,18 +53,84 @@ impl Bindable for TcpSocket {
     }
 }
 
+const TCP_LISTEN_BACKLOG_ENV: &str = "ET_TCP_LISTEN_BACKLOG";
+const TCP_LISTEN_BACKLOG_MIN: u32 = 1024;
+const TCP_LISTEN_BACKLOG_MAX: u32 = 65535;
+const TCP_LISTEN_BACKLOG_FALLBACK: u32 = 4096;
+
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn read_kernel_somaxconn() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .ok()
+        .and_then(|s| parse_positive_u32(&s))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_kernel_somaxconn() -> Option<u32> {
+    None
+}
+
+fn resolve_tcp_listen_backlog(
+    env_override: Option<&str>,
+    kernel_somaxconn: Option<u32>,
+) -> (u32, bool, bool) {
+    if let Some(raw) = env_override {
+        if let Some(requested) = parse_positive_u32(raw) {
+            let backlog = requested.min(i32::MAX as u32);
+            let truncated = kernel_somaxconn.is_some_and(|max| backlog > max);
+            return (backlog, truncated, false);
+        }
+        let fallback = kernel_somaxconn
+            .map(|v| v.clamp(TCP_LISTEN_BACKLOG_MIN, TCP_LISTEN_BACKLOG_MAX))
+            .unwrap_or(TCP_LISTEN_BACKLOG_FALLBACK);
+        return (fallback, false, true);
+    }
+
+    let backlog = kernel_somaxconn
+        .map(|v| v.clamp(TCP_LISTEN_BACKLOG_MIN, TCP_LISTEN_BACKLOG_MAX))
+        .unwrap_or(TCP_LISTEN_BACKLOG_FALLBACK);
+    (backlog, false, false)
+}
+
+pub(crate) fn tcp_listen_backlog() -> u32 {
+    let env_override = std::env::var(TCP_LISTEN_BACKLOG_ENV).ok();
+    let kernel_somaxconn = read_kernel_somaxconn();
+    let (backlog, truncated, invalid_env) =
+        resolve_tcp_listen_backlog(env_override.as_deref(), kernel_somaxconn);
+    if invalid_env {
+        tracing::warn!(
+            env = TCP_LISTEN_BACKLOG_ENV,
+            value = ?env_override,
+            fallback = backlog,
+            "invalid TCP listen backlog override; using default"
+        );
+    } else if truncated {
+        tracing::warn!(
+            requested = backlog,
+            somaxconn = ?kernel_somaxconn,
+            env = TCP_LISTEN_BACKLOG_ENV,
+            "TCP listen backlog exceeds kernel net.core.somaxconn and will be clamped by the kernel"
+        );
+    } else {
+        tracing::info!(
+            backlog,
+            somaxconn = ?kernel_somaxconn,
+            "configured TCP listener backlog"
+        );
+    }
+    backlog
+}
+
 impl Bindable for TcpListener {
     const TYPE: socket2::Type = socket2::Type::STREAM;
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::TCP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
-        // Allow bursts of reconnects after a relay restart, capped by somaxconn.
-        let backlog = if cfg!(target_os = "linux") {
-            32768
-        } else {
-            8192
-        };
-        Ok(TcpSocket::finalize(socket)?.listen(backlog)?)
+        Ok(TcpSocket::finalize(socket)?.listen(tcp_listen_backlog())?)
     }
 }
 
@@ -757,5 +823,26 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(condition().await, "Timeout waiting for {what}")
+    }
+
+    #[test]
+    fn tcp_listen_backlog_follows_somaxconn_and_env_override() {
+        use super::{parse_positive_u32, resolve_tcp_listen_backlog};
+
+        assert_eq!(parse_positive_u32("65535\n"), Some(65535));
+        assert_eq!(parse_positive_u32("0"), None);
+        assert_eq!(parse_positive_u32("abc"), None);
+
+        // Default follows kernel somaxconn clamped to [1024, 65535].
+        assert_eq!(resolve_tcp_listen_backlog(None, Some(65535)), (65535, false, false));
+        assert_eq!(resolve_tcp_listen_backlog(None, Some(4096)), (4096, false, false));
+        assert_eq!(resolve_tcp_listen_backlog(None, Some(128)), (1024, false, false));
+        assert_eq!(resolve_tcp_listen_backlog(None, Some(262144)), (65535, false, false));
+        assert_eq!(resolve_tcp_listen_backlog(None, None), (4096, false, false));
+
+        // Explicit override works and flags truncation when exceeding kernel somaxconn.
+        assert_eq!(resolve_tcp_listen_backlog(Some("8192"), Some(65535)), (8192, false, false));
+        assert_eq!(resolve_tcp_listen_backlog(Some("32768"), Some(4096)), (32768, true, false));
+        assert_eq!(resolve_tcp_listen_backlog(Some("invalid"), Some(16384)), (16384, false, true));
     }
 }

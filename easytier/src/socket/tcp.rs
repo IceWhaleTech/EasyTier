@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     common::netns::NetNS,
     socket_protector::protect_native_socket,
-    tunnel::common::{BindDev, apply_socket_mark, bind},
+    tunnel::common::{BindDev, apply_socket_mark, bind, tcp_listen_backlog},
 };
 
 enum RuntimeTcpSocketInner {
@@ -306,15 +306,9 @@ pub(crate) async fn bind_tcp_listener(
     if bind_options.bind_device.is_none() && purpose == TcpListenPurpose::PortLease {
         bind_options.bind_device = Some(String::new());
     }
-    // Allow bursts of reconnects after a relay restart, capped by somaxconn.
-    let backlog = if cfg!(target_os = "linux") {
-        32768
-    } else {
-        8192
-    };
     let listener = create_tcp_socket(addr, &bind_options)
         .await?
-        .listen(backlog)?;
+        .listen(tcp_listen_backlog())?;
     Ok(RuntimeTcpListener {
         listener,
         purpose,

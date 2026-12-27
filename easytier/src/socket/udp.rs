@@ -168,20 +168,61 @@ impl RuntimeUdpSocketFactory {
 /// normally doubles the requested size for packet metadata, subject to rmem_max.
 #[cfg(target_os = "linux")]
 fn tune_udp_listener_recv_buffer(socket: &UdpSocket) {
-    const REQUEST: usize = 16 * 1024 * 1024;
+    const ENV_KEY: &str = "ET_UDP_LISTEN_RCVBUF";
+    const MIN_REQUEST: usize = 4 * 1024 * 1024;
+    const MAX_DEFAULT_REQUEST: usize = 16 * 1024 * 1024;
+
+    let kernel_rmem_max = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0);
+    let env_override = std::env::var(ENV_KEY).ok();
+    let request = match env_override.as_deref() {
+        Some(raw) => match raw.trim().parse::<usize>().ok().filter(|&v| v > 0) {
+            Some(v) => v,
+            None => {
+                let fallback = kernel_rmem_max
+                    .map(|v| v.clamp(MIN_REQUEST, MAX_DEFAULT_REQUEST))
+                    .unwrap_or(MIN_REQUEST);
+                tracing::warn!(
+                    env = ENV_KEY,
+                    value = ?env_override,
+                    fallback,
+                    "invalid UDP receive buffer override; using default"
+                );
+                fallback
+            }
+        },
+        None => kernel_rmem_max
+            .map(|v| v.clamp(MIN_REQUEST, MAX_DEFAULT_REQUEST))
+            .unwrap_or(MIN_REQUEST),
+    };
+
     let sock = socket2::SockRef::from(socket);
-    if sock.recv_buffer_size().is_ok_and(|size| size < REQUEST)
-        && let Err(err) = sock.set_recv_buffer_size(REQUEST)
+    if sock.recv_buffer_size().is_ok_and(|size| size < request)
+        && let Err(err) = sock.set_recv_buffer_size(request)
     {
-        tracing::warn!(?err, "failed to increase listener receive buffer");
+        tracing::warn!(?err, request, "failed to increase listener receive buffer");
     }
     if let Ok(actual) = sock.recv_buffer_size() {
-        tracing::info!(
-            local = ?socket.local_addr(),
-            requested_bytes = REQUEST,
-            actual_bytes = actual,
-            "UDP listener receive buffer"
-        );
+        if env_override.is_some() && kernel_rmem_max.is_some_and(|max| request > max) {
+            tracing::warn!(
+                local = ?socket.local_addr(),
+                requested_bytes = request,
+                actual_bytes = actual,
+                rmem_max = ?kernel_rmem_max,
+                env = ENV_KEY,
+                "UDP listener receive buffer exceeds net.core.rmem_max and was clamped by the kernel"
+            );
+        } else {
+            tracing::info!(
+                local = ?socket.local_addr(),
+                requested_bytes = request,
+                actual_bytes = actual,
+                rmem_max = ?kernel_rmem_max,
+                "UDP listener receive buffer"
+            );
+        }
     }
 }
 
